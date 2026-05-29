@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+output/
+output/_searxng*.html
+output/phase2/phase2_hits_*.json
+data/chrome-profile/
+.pytest_cache/
+*.egg-info/

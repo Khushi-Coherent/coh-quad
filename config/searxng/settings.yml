@@ -1,0 +1,16 @@
+# Local Vendor Intelligence SearXNG — mounted into Docker at /etc/searxng
+use_default_settings: true
+
+server:
+  # Required for JSON/RSS API (otherwise /search?format=json returns 403)
+  secret_key: "vendor-intel-local-change-me"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+    - rss

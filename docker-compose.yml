@@ -1,0 +1,21 @@
+# Optional SearXNG backup for Vendor Intelligence (live search).
+# Start: docker compose up -d
+# Test:  http://127.0.0.1:8080
+# Workers: latest image uses Granian (GRANIAN_WORKERS), not uWSGI.
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: vendor-intel-searxng
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config/searxng:/etc/searxng:ro
+    environment:
+      - GRANIAN_WORKERS=5
+      - GRANIAN_THREADS=4
+      - GRANIAN_LOG_LEVEL=info
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
