@@ -484,8 +484,107 @@ def has_valid_candidate_domain(domain: str, url: str = "") -> bool:
     return True
 
 
+def _is_category_phrase(name: str) -> bool:
+    """
+    CHANGED: category phrase rejection — generic landscape titles, not companies.
+  """
+    low = name.lower().strip()
+
+    if low in {
+        "india",
+        "global",
+        "international",
+        "worldwide",
+        "national",
+        "pharmaceutical",
+        "pharmaceuticals",
+        "pharma",
+        "cybersecurity",
+        "technology",
+        "technologies",
+        "software",
+        "hardware",
+        "digital",
+        "usa",
+        "uk",
+    }:
+        return True
+
+    _category_endings = (
+        " distributors",
+        " dealers",
+        " suppliers",
+        " importers",
+        " exporters",
+        " traders",
+        " wholesalers",
+        " retailers",
+        " companies",
+        " firms",
+        " vendors",
+        " providers",
+        " manufacturers list",
+        " distributors list",
+        " companies list",
+        " exporters read",
+        " importers list",
+    )
+    if any(low.endswith(e) for e in _category_endings):
+        return True
+
+    _generic_starts = (
+        "top ",
+        "best ",
+        "leading ",
+        "major ",
+        "largest ",
+        "list of ",
+        "complete list",
+        "all ",
+        "india ",
+        "global ",
+        "international ",
+    )
+    if any(low.startswith(s) for s in _generic_starts):
+        if any(low.endswith(e) for e in _category_endings):
+            return True
+
+    _role_words = (
+        "distributor",
+        "supplier",
+        "dealer",
+        "trader",
+        "wholesaler",
+        "importer",
+        "exporter",
+        "retailer",
+        "reseller",
+    )
+    words = low.split()
+    if words and words[-1] in _role_words:
+        _formal_suffixes = (
+            "ltd",
+            "limited",
+            "pvt",
+            "inc",
+            "corp",
+            "llp",
+            "llc",
+            "co",
+            "gmbh",
+            "plc",
+        )
+        if not any(w in _formal_suffixes for w in words):
+            return True
+
+    return False
+
+
 def is_plausible_company_name(name: str, domain: str = "") -> bool:
     if not name or len(name) < 3:
+        return False
+    # CHANGED: category phrase rejection
+    if _is_category_phrase(name):
         return False
     from vendor_intel.discovery.company_registry import is_blocklisted_domain
 
@@ -622,6 +721,49 @@ _VALIDATION_JUNK_EXACT = frozenset(
         "india pharma companies",
         "cybersecurity companies",
         "pharmaceutical manufacturers",
+        # CHANGED: full landscape mode — generic pharma/distribution phrases from listicles
+        "right pharmaceutical distributor",
+        "india pharmaceuticals dealers",
+        "medicine wholesale distributors",
+        "pharma distributors list",
+        "pharmaceutical supplier from",
+        "global pharmaceutical supplier",
+        "medical equipment suppliers",
+        "pharma exporters read",
+        "india pharmaceuticals importers",
+        "india pharmaceuticals market",
+        "india mankind pharma",
+        "global scale eskag pharma private limited",
+        "top pharmaceutical companies",
+        "leading pharmaceutical companies",
+        "pharmaceutical companies list",
+        "pharma companies in india",
+        "list of pharmaceutical companies",
+        "pharmaceutical distributors india",
+        "pharma distributors india",
+        "drug manufacturers india",
+        "medicine companies india",
+        "pharmaceutical suppliers india",
+        "top cybersecurity companies",
+        "leading cybersecurity firms",
+        "cybersecurity companies list",
+        "cybersecurity vendors india",
+        "network security companies",
+        "top it companies",
+        "leading software companies",
+        "it companies india",
+        "software companies list",
+        "usa",
+        "uk",
+        "read more",
+        "view all",
+        "see more",
+        "click here",
+        "learn more",
+        "explore",
+        "browse",
+        "search results",
+        "page not found",
     }
 )
 
@@ -897,6 +1039,8 @@ def looks_like_company_site(url: str, domain: str, title: str) -> bool:
 
 
 def extract_names_from_text(text: str, *, max_names: int = 35) -> list[str]:
+    from vendor_intel.discovery.entity_scoring import is_bad_phrase
+
     if not text:
         return []
     found: list[str] = []

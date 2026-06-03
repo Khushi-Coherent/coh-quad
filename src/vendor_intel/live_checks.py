@@ -105,6 +105,19 @@ def validate_live_settings(settings: Settings) -> list[str]:
             "Google Alerts enabled — set GOOGLE_ALERTS_RSS_URLS or run scripts/run_alerts_worker.py."
         )
 
+    if not is_mock_run(settings):
+        try:
+            from vendor_intel.utils.domain_corrections import hostname_resolves
+
+            probes = ("www.braskem.com.br", "google.com")
+            if not any(hostname_resolves(h) for h in probes):
+                warnings.append(
+                    "DNS: cannot resolve test hosts (braskem.com.br / google.com). "
+                    "Crawls will fail locally — try Google DNS 8.8.8.8 or use ddgs.extract fallback."
+                )
+        except Exception:
+            pass
+
     if errors:
         raise LiveConfigError("\n".join(f"  - {e}" for e in errors))
     return warnings
@@ -113,6 +126,20 @@ def validate_live_settings(settings: Settings) -> list[str]:
 def print_run_banner(settings: Settings, warnings: list[str]) -> None:
     mode = "MOCK (demo)" if is_mock_run(settings) else "LIVE"
     print(f"\n=== Vendor Intelligence — {mode} ===")
+    try:
+        from vendor_intel.config import Settings
+
+        s = Settings.load()
+        prof = getattr(s, "pipeline_profile", "quality")
+        print(f"  Pipeline profile: {prof}")
+        if s.pipeline_recall_mode:
+            print("  Mode: RECALL (broad export, noise OK)")
+        elif prof in ("quality", "balanced"):
+            print("  Mode: QUALITY (entity gate + export filter, ~25-65 rows)")
+        if getattr(s, "pipeline_use_ssc", True) and prof != "deep":
+            print("  Enrichment: SSC (server-side content, fast)")
+    except Exception:
+        pass
     if is_mock_run(settings):
         print("  Data: hardcoded demo companies (no search/API).")
         print("  To go live: set USE_MOCK_DATA=false in .env — see LIVE_SETUP.md")
@@ -121,7 +148,10 @@ def print_run_banner(settings: Settings, warnings: list[str]) -> None:
 
         print(f"  Search: {search_stack_description(settings)}")
         print("  Fallback: Wikipedia when web search is thin")
-        print(f"  LLM: {settings.llm_provider} (1 call per run)")
+        print(
+            f"  LLM: {settings.llm_provider} "
+            f"(~1 compile + ~1 classify per company; see run summary)"
+        )
         if settings.web_fetch_enabled:
             backend = (settings.scrape_backend or "ddgs").strip().lower()
             fmt = getattr(settings, "scrape_extract_fmt", "text_markdown")

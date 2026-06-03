@@ -14,12 +14,14 @@ from vendor_intel.discovery.discovery_query_engine import (
     QueryYieldTracker,
     infer_sub_sector,
     mutate_low_yield_query,
+    query_cache_key,
     sub_sector_query_pool,
 )
 from vendor_intel.discovery.discovery_query_quality import (
     is_listicle_discovery_query,
     sanitize_discovery_query,
 )
+from vendor_intel.discovery.sector_tree import build_sector_tree_prompts
 from vendor_intel.discovery.volume_prompts import build_volume_prompts
 from vendor_intel.funnel.prompt_builder import build_widen_prompts
 from vendor_intel.mock.fixtures import generate_mock_discovery_hits, is_mock_run
@@ -27,7 +29,6 @@ from vendor_intel.models import DiscoveryHit, RunConfig, RunState
 
 
 def _sanitize_prompt_text(text: str) -> str:
-    """Drop or rewrite listicle-style queries before DDG."""
     text = sanitize_discovery_query((text or "").strip())
     if not text or is_listicle_discovery_query(text):
         return ""
@@ -41,39 +42,75 @@ def _tag_prompt(p: dict[str, str]) -> dict[str, str]:
     return {**p, "sub_sector": sector}
 
 
+def _drop_already_searched_prompts(
+    prompts: list[dict[str, str]],
+    tracker: QueryYieldTracker,
+    *,
+    pass_label: str = "",
+) -> list[dict[str, str]]:
+    """Remove prompts whose exact query text already ran (common in widen pass)."""
+    fresh: list[dict[str, str]] = []
+    skipped = 0
+    for p in prompts:
+        text = (p.get("text") or "").strip()
+        if not text:
+            continue
+        if query_cache_key(text) in tracker.seen_queries:
+            skipped += 1
+            continue
+        fresh.append(p)
+    if skipped:
+        label = f" ({pass_label})" if pass_label else ""
+        print(
+            f"  [discovery] Skipped {skipped} repeat search(es){label} - "
+            f"same query text already ran earlier (different roles can share one query)",
+            flush=True,
+        )
+    return fresh
+
+
 def all_search_prompts(config: RunConfig, settings: Settings | None = None) -> list[dict[str, str]]:
-    """Funnel L0–L2, discovery P1–P9, plus volume prompts for ~100 companies."""
+    """Funnel + discovery + sector tree + volume prompts (deduped)."""
     funnel = list(config.funnel_prompts or [])
     discovery = [p for p in (config.prompts or []) if p.get("id") not in {"L0", "L1", "L2"}]
     seen: set[str] = set()
     out: list[dict[str, str]] = []
-    for p in funnel + discovery:
-        text = _sanitize_prompt_text((p.get("text") or "").strip())
-        if not text:
-            continue
-        key = " ".join(text.lower().split())
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(_tag_prompt({**p, "text": text}))
+
+    def _append_prompts(rows: list[dict[str, str]]) -> None:
+        for p in rows:
+            text = _sanitize_prompt_text((p.get("text") or "").strip())
+            if not text:
+                continue
+            key = query_cache_key(text)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(_tag_prompt({**p, "text": text}))
+
+    _append_prompts(funnel + discovery)
 
     scope = config.scope or {}
     geo = (scope.get("geographies") or ["global"])[0]
     market = str(scope.get("market") or "")
     terms = scope.get("industry_terms") if isinstance(scope.get("industry_terms"), list) else []
     eco = scope.get("ecosystem_functions") if isinstance(scope.get("ecosystem_functions"), list) else []
-    vol_n = settings.volume_prompt_count if settings else 22
-    for p in build_volume_prompts(
-        market, geo, industry_terms=terms, ecosystem_functions=eco, max_prompts=vol_n
-    ):
-        text = _sanitize_prompt_text((p.get("text") or "").strip())
-        if not text:
-            continue
-        key = " ".join(text.lower().split())
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(_tag_prompt({**p, "text": text}))
+
+    _append_prompts(
+        build_sector_tree_prompts(market, geo, industry_terms=terms, max_prompts=16)
+    )
+
+    from vendor_intel.pipeline.geo_limits import is_global_geography, pipeline_limits
+
+    if settings:
+        lim = pipeline_limits(settings, recall=False, country=str(geo))
+        vol_n = int(lim["volume_prompts"])
+    else:
+        vol_n = 22 if not is_global_geography(str(geo)) else 36
+    _append_prompts(
+        build_volume_prompts(
+            market, geo, industry_terms=terms, ecosystem_functions=eco, max_prompts=vol_n
+        )
+    )
     return out
 
 
@@ -102,10 +139,25 @@ async def _run_prompt(
     geo: str,
     hits: list[DiscoveryHit],
     tracker: QueryYieldTracker,
-) -> None:
+) -> float | None:
+    """Run one query; return yield ratio or None if skipped (cache hit)."""
     text = p.get("text", "")
     if not text:
-        return
+        return None
+    qkey = query_cache_key(text)
+    pid = str(p.get("id") or "?")
+    if qkey in tracker.seen_queries:
+        first = tracker.searched_query_sources.get(qkey, "?")
+        if first != pid:
+            print(
+                f"  [discovery] skip repeat search (already ran as {first}, now {pid}): "
+                f"{text[:56]}",
+                flush=True,
+            )
+        return None
+    tracker.seen_queries.add(qkey)
+    tracker.searched_query_sources[qkey] = pid
+
     pid = str(p.get("id", "P0"))
     sector = str(p.get("sub_sector") or infer_sub_sector(text, pid))
     uniq_before = _unique_company_count(hits)
@@ -144,23 +196,23 @@ async def _run_prompt(
 
     uniq_after = _unique_company_count(hits)
     valid_after = _valid_unique_count(hits, scope)
-    tracker.record(
+    unique_added = max(0, uniq_after - uniq_before)
+    raw_hits = len(results)
+    ratio = tracker.record(
         query_id=pid,
         query=text,
         sub_sector=sector,
-        raw_hits=len(results),
-        unique_added=max(0, uniq_after - uniq_before),
+        raw_hits=raw_hits,
+        unique_added=unique_added,
         validated_added=max(0, valid_after - valid_before),
     )
-    m = tracker.by_query.get(pid)
-    yld = m.yield_score if m else 0.0
     print(
-        f"  [discovery] {pid} ({sector}): {len(results)} hits, "
-        f"+{max(0, uniq_after - uniq_before)} companies, "
-        f"+{max(0, valid_after - valid_before)} validated "
-        f"({valid_after} valid / {uniq_after} unique, yield={yld:.2f})",
+        f"  [discovery] {pid} ({sector}): {raw_hits} hits, "
+        f"+{unique_added} companies, yield={ratio:.2f} "
+        f"({uniq_after} unique)",
         flush=True,
     )
+    return ratio
 
 
 async def _discover_live(
@@ -172,17 +224,22 @@ async def _discover_live(
     settings: Settings | None = None,
     tracker: QueryYieldTracker | None = None,
     allow_mutations: bool = True,
+    initial_hits: list[DiscoveryHit] | None = None,
+    pass_label: str = "",
 ) -> tuple[list[DiscoveryHit], QueryYieldTracker]:
     tracker = tracker or QueryYieldTracker()
     set_registry_scope(scope)
-    hits: list[DiscoveryHit] = list(seed_discovery_hits(scope))
-    if hits:
-        n_co = len({h.name_raw for h in hits})
-        print(
-            f"  [discovery] LLM seed companies: {n_co} names, {len(hits)} hits "
-            f"({scope_summary(scope)})",
-            flush=True,
-        )
+    if initial_hits is not None:
+        hits = initial_hits
+    else:
+        hits = list(seed_discovery_hits(scope))
+        if hits:
+            n_co = len({h.name_raw for h in hits})
+            print(
+                f"  [discovery] LLM seed companies: {n_co} names, {len(hits)} hits "
+                f"({scope_summary(scope)})",
+                flush=True,
+            )
     market = str(scope.get("market") or fallback_query)
     search_topic = str(scope.get("search_topic") or market)
     geo = (scope.get("geographies") or ["global"])[0]
@@ -190,87 +247,107 @@ async def _discover_live(
     ordered = [p for p in prompts if p.get("id") in {"L0", "L1", "L2"}]
     ordered.sort(key=lambda p: p.get("id", ""))
     rest = [p for p in prompts if p not in ordered]
-    tagged = [_tag_prompt(p) for p in ordered + rest]
-    prioritized = tracker.prioritize(tagged)
+    prioritized = tracker.prioritize([_tag_prompt(p) for p in ordered + rest])
+    prioritized = _drop_already_searched_prompts(
+        prioritized, tracker, pass_label=pass_label or "pre-filter"
+    )
 
-    stop_at = 180
-    min_prompts_run = 15
+    min_prompts_run = 12
+    yield_min_unique = 120
+    yield_threshold = 0.08
+    yield_window = 8
     if settings:
-        stop_at = max(80, int(settings.target_unique_companies))
-        total_prompts = len(prioritized)
-        min_prompts_run = min(32, max(20, total_prompts // 2))
+        min_prompts_run = min(20, max(12, len(prioritized) // 3))
+        yield_min_unique = int(getattr(settings, "discovery_yield_min_unique", 120))
+        yield_threshold = float(getattr(settings, "yield_stop_threshold", 0.08))
+        yield_window = int(getattr(settings, "low_yield_consecutive", 8))
 
     prompts_run = 0
+    pending_expansion: list[dict[str, str]] = []
+
     for p in prioritized:
+        if pending_expansion:
+            ep = pending_expansion.pop(0)
+            await _run_prompt(
+                router, ep, scope=scope, market=market, search_topic=search_topic,
+                geo=geo, hits=hits, tracker=tracker,
+            )
+
         text = p.get("text", "")
         if not text:
             continue
         prompts_run += 1
-        await _run_prompt(
-            router,
-            p,
-            scope=scope,
-            market=market,
-            search_topic=search_topic,
-            geo=geo,
-            hits=hits,
-            tracker=tracker,
+        ratio = await _run_prompt(
+            router, p, scope=scope, market=market, search_topic=search_topic,
+            geo=geo, hits=hits, tracker=tracker,
         )
+
+        # High-yield dynamic expansion (not blind V1-V40 repeats)
+        if ratio is not None and ratio >= 0.22:
+            sector = str(p.get("sub_sector") or "general")
+            for ep in tracker.expansion_prompts_for_sector(
+                sector, geo, seen=tracker.seen_queries, max_new=3
+            ):
+                pending_expansion.append(ep)
+
         n_after = _unique_company_count(hits)
-        if n_after >= stop_at and prompts_run >= min_prompts_run:
+        if tracker.should_stop_on_yield(
+            n_after,
+            min_unique=yield_min_unique,
+            threshold=yield_threshold,
+            window=yield_window,
+            min_prompts_run=min_prompts_run,
+            prompts_run=prompts_run,
+        ):
             print(
-                f"  [discovery] Early stop: {n_after} unique companies after "
-                f"{prompts_run} prompts (target {stop_at})",
+                f"  [discovery] Yield stop: {n_after} unique, last {yield_window} prompts "
+                f"avg yield < {yield_threshold:.0%} — stopping duplicate discovery",
                 flush=True,
             )
             break
 
+    # Drain high-yield expansion queue (bounded)
+    for ep in pending_expansion[:6]:
+        await _run_prompt(
+            router, ep, scope=scope, market=market, search_topic=search_topic,
+            geo=geo, hits=hits, tracker=tracker,
+        )
+
     if allow_mutations and (settings is None or not is_mock_run(settings)):
-        mutation_prompts: list[dict[str, str]] = []
-        seen_mut: set[str] = set()
-        for m in tracker.low_yield_queries(max_items=4):
-            for attempt in range(2):
-                mut_text = mutate_low_yield_query(m.query, attempt)
-                if not mut_text:
-                    continue
-                key = mut_text.lower()
-                if key in seen_mut:
-                    continue
-                seen_mut.add(key)
-                mutation_prompts.append(
-                    {
-                        "id": f"MU{m.query_id[:6]}_{attempt}",
-                        "level": "mutation",
-                        "text": mut_text,
-                        "sub_sector": m.sub_sector,
-                    }
+        avg_yield = (
+            sum(tracker.recent_yields) / len(tracker.recent_yields)
+            if tracker.recent_yields
+            else 0.0
+        )
+        if avg_yield >= yield_threshold and len(tracker.recent_yields) >= 3:
+            mutation_prompts: list[dict[str, str]] = []
+            for m in tracker.low_yield_queries(max_items=2):
+                mut_text = mutate_low_yield_query(m.query, 0)
+                if mut_text and query_cache_key(mut_text) not in tracker.seen_queries:
+                    mutation_prompts.append(
+                        {
+                            "id": f"MU{m.query_id[:6]}",
+                            "level": "mutation",
+                            "text": mut_text,
+                            "sub_sector": m.sub_sector,
+                        }
+                    )
+            for sector in tracker.undercovered_sectors(target=5)[:2]:
+                for row in sub_sector_query_pool(sector, market, geo, count=1):
+                    k = query_cache_key(row["text"])
+                    if k not in tracker.seen_queries:
+                        mutation_prompts.append(row)
+            if mutation_prompts:
+                print(
+                    f"  [discovery] {len(mutation_prompts)} targeted mutations "
+                    f"(avg yield {avg_yield:.2f})",
+                    flush=True,
                 )
-
-        for sector in tracker.undercovered_sectors(target=5)[:3]:
-            for row in sub_sector_query_pool(sector, market, geo, count=2):
-                key = row["text"].lower()
-                if key in seen_mut:
-                    continue
-                seen_mut.add(key)
-                mutation_prompts.append(row)
-
-        if mutation_prompts:
-            print(
-                f"  [discovery] Running {len(mutation_prompts[:10])} mutation / "
-                f"sub-sector boost queries",
-                flush=True,
-            )
-            for p in mutation_prompts[:10]:
-                await _run_prompt(
-                    router,
-                    p,
-                    scope=scope,
-                    market=market,
-                    search_topic=search_topic,
-                    geo=geo,
-                    hits=hits,
-                    tracker=tracker,
-                )
+                for mp in mutation_prompts[:4]:
+                    await _run_prompt(
+                        router, mp, scope=scope, market=market,
+                        search_topic=search_topic, geo=geo, hits=hits, tracker=tracker,
+                    )
 
     return hits, tracker
 
@@ -304,31 +381,40 @@ async def run_discovery(
             tracker=tracker,
         )
 
-    target = settings.target_unique_companies
     geo = (scope.get("geographies") or ["global"])[0]
     market = str(scope.get("market") or state.query)
     eco = scope.get("ecosystem_functions") if isinstance(scope.get("ecosystem_functions"), list) else []
     max_widen = settings.widen_loop_max
+    widen_lt = settings.widen_if_unique_lt
 
-    while _unique_company_count(hits) < settings.widen_if_unique_lt and state.widen_loops < max_widen:
+    # Widen only while still below target AND queries remain productive
+    while (
+        state.widen_loops < max_widen
+        and _unique_company_count(hits) < min(widen_lt, settings.target_unique_companies)
+    ):
+        avg_y = (
+            sum(tracker.recent_yields) / len(tracker.recent_yields)
+            if tracker.recent_yields
+            else 1.0
+        )
+        if avg_y < settings.yield_stop_threshold and len(tracker.recent_yields) >= 5:
+            print(
+                f"  [discovery] Skip widen loop — low yield ({avg_y:.2f})",
+                flush=True,
+            )
+            break
         state.widen_loops += 1
         anchor = (scope.get("anchor_company") or "").strip() or None
         extra = build_widen_prompts(market, geo, anchor_company=anchor)
         terms = scope.get("industry_terms") if isinstance(scope.get("industry_terms"), list) else []
         extra.extend(
-            build_volume_prompts(
-                market,
-                geo,
-                industry_terms=terms,
-                ecosystem_functions=eco,
-                max_prompts=10,
-            )[state.widen_loops * 2 : (state.widen_loops + 1) * 2 + 10]
+            build_sector_tree_prompts(market, geo, industry_terms=terms, max_prompts=6)
         )
         extra = [_tag_prompt(p) for p in extra if _sanitize_prompt_text(p.get("text", ""))]
         if is_mock_run(settings):
             hits.extend(generate_mock_discovery_hits(state.query, extra, "widen"))
         else:
-            widen_hits, tracker = await _discover_live(
+            await _discover_live(
                 search_router,
                 extra,
                 scope=scope,
@@ -336,10 +422,9 @@ async def run_discovery(
                 settings=settings,
                 tracker=tracker,
                 allow_mutations=False,
+                initial_hits=hits,
+                pass_label="widen pass",
             )
-            hits.extend(widen_hits)
-        if _unique_company_count(hits) >= target:
-            break
 
     state.discovery_hits = [h for h in hits if h.name_raw and h.source_url]
     state.query_yield_metrics = tracker.summary()

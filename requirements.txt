@@ -40,3 +40,7 @@ lxml>=5.0.0                   # HTML parser (helps trafilatura on Windows)
 
 # --- Entity deduplication ---
 rapidfuzz>=3.10.0
+
+# --- smart_crawl (run_pipeline.py Phase 3 enrichment) ---
+openai>=1.0.0                  # LLM extraction inside crawler/smart_crawl.py
+scrapling>=0.4.0                 # AsyncFetcher / StealthyFetcher for smart_crawl

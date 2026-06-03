@@ -43,6 +43,11 @@ def _resolve_backend_param(backend: str) -> str:
     return backend
 
 
+def _is_empty_ddgs_message(msg: str) -> bool:
+    low = msg.lower()
+    return "no results found" in low or "no results" in low and "found" in low
+
+
 def _worker_search(
     query: str,
     worker_id: int,
@@ -61,38 +66,52 @@ def _worker_search(
     results: list[dict[str, str]] = []
     error: str | None = None
     backend_param = _resolve_backend_param(backend)
+    engines = [e.strip() for e in backend_param.split(",") if e.strip()]
+    engine_used = backend_param
 
     try:
         import warnings
         from ddgs import DDGS
 
-        # CHANGED: ddg worker pool — deedy5/ddgs uses proxy/timeout/verify, not headers=
         kwargs: dict[str, Any] = {"timeout": max(10, timeout), "verify": True, "proxy": None}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             with DDGS(**kwargs) as ddgs:
-                raw = ddgs.text(
-                    query,
-                    region=region,
-                    max_results=max_results,
-                    backend=backend_param,
-                    safesearch="moderate",
-                )
-                for r in raw or []:
-                    if not isinstance(r, dict):
-                        continue
-                    href = r.get("href") or r.get("link") or ""
-                    if not href:
-                        continue
-                    results.append(
-                        {
-                            "title": r.get("title", ""),
-                            "href": href,
-                            "body": r.get("body") or r.get("snippet") or "",
-                        }
-                    )
+                for eng in engines:
+                    engine_used = eng
+                    try:
+                        raw = ddgs.text(
+                            query,
+                            region=region,
+                            max_results=max_results,
+                            backend=eng,
+                            safesearch="moderate",
+                        )
+                    except Exception as exc:
+                        msg = str(exc)[:300]
+                        if _is_empty_ddgs_message(msg):
+                            continue
+                        error = msg
+                        break
+                    for r in raw or []:
+                        if not isinstance(r, dict):
+                            continue
+                        href = r.get("href") or r.get("link") or ""
+                        if not href:
+                            continue
+                        results.append(
+                            {
+                                "title": r.get("title", ""),
+                                "href": href,
+                                "body": r.get("body") or r.get("snippet") or "",
+                            }
+                        )
+                    if results:
+                        break
     except Exception as exc:
-        error = str(exc)[:300]
+        msg = str(exc)[:300]
+        if not _is_empty_ddgs_message(msg):
+            error = msg
 
     return {
         "worker_id": worker_id,
@@ -101,7 +120,7 @@ def _worker_search(
         "error": error,
         "delay_used": delay,
         "ua_used": ua[:40],
-        "backend_used": backend_param,
+        "backend_used": engine_used,
     }
 
 
@@ -138,22 +157,32 @@ class DDGWorkerPool:
                 self.timeout,
             )
             result = future.result(timeout=self.timeout + 15)
+            wid = result.get("worker_id", worker_id)
+            hits = result.get("results", [])
             if result.get("error"):
+                err = str(result["error"])[:120]
+                print(
+                    f"  [DDGPool worker-{wid}] '{query[:50]}' failed: {err}",
+                    flush=True,
+                )
                 logger.warning(
-                    "[DDGPool worker-%s] error on '%s': %s",
-                    worker_id,
+                    "[DDGPool worker-%s] '%s': %s",
+                    wid,
                     query[:50],
-                    str(result["error"])[:120],
+                    err,
                 )
                 return []
-            hits = result.get("results", [])
             print(
-                f"  [DDGPool worker-{result.get('worker_id', worker_id)}] "
-                f"'{query[:50]}' → {len(hits)} hits",
+                f"  [DDGPool worker-{wid}] '{query[:50]}' → {len(hits)} hits "
+                f"({result.get('backend_used', '')})",
                 flush=True,
             )
             return hits
         except FuturesTimeoutError:
+            print(
+                f"  [DDGPool worker-{worker_id}] '{query[:50]}' → timeout",
+                flush=True,
+            )
             logger.warning("[DDGPool worker-%s] timeout on '%s'", worker_id, query[:50])
             return []
         except Exception as exc:
@@ -185,16 +214,19 @@ class DDGWorkerPool:
             query = futures[fut]
             try:
                 data = fut.result()
+                wid = data.get("worker_id", "?")
                 if data.get("error"):
-                    logger.warning(
-                        "[DDGPool] '%s' error: %s", query[:50], str(data["error"])[:100]
+                    print(
+                        f"  [DDGPool worker-{wid}] '{query[:50]}' failed: "
+                        f"{str(data['error'])[:80]}",
+                        flush=True,
                     )
                     results[query] = []
                 else:
                     results[query] = data.get("results", [])
                     print(
-                        f"  [DDGPool worker-{data.get('worker_id', '?')}] "
-                        f"'{query[:50]}' → {len(results[query])} hits",
+                        f"  [DDGPool worker-{wid}] '{query[:50]}' → "
+                        f"{len(results[query])} hits ({data.get('backend_used', '')})",
                         flush=True,
                     )
             except Exception as exc:
@@ -202,13 +234,13 @@ class DDGWorkerPool:
                 results[query] = []
         return results
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, wait: bool = True) -> None:
         if self._executor:
-            self._executor.shutdown(wait=False)
+            try:
+                self._executor.shutdown(wait=wait, cancel_futures=not wait)
+            except TypeError:
+                self._executor.shutdown(wait=wait)
             self._executor = None
-
-    def __del__(self) -> None:
-        self.shutdown()
 
 
 _pool: DDGWorkerPool | None = None
@@ -235,7 +267,20 @@ def get_ddg_pool(
         )
         print(
             f"  [DDGPool] Initialized {n_workers} worker processes "
-            f"(delay {min_delay}-{max_delay}s, backend={resolved})",
+            f"(delay {min_delay}-{max_delay}s, backend={resolved}); "
+            f"0 hits is normal — Bing HTML fills gaps",
             flush=True,
         )
     return _pool
+
+
+def shutdown_ddg_pool(*, wait: bool = True) -> None:
+    """Release DDG worker processes so the CLI exits cleanly (Windows atexit hang)."""
+    global _pool
+    if _pool is None:
+        return
+    try:
+        _pool.shutdown(wait=wait)
+    except Exception as exc:
+        logger.debug("DDG pool shutdown: %s", exc)
+    _pool = None

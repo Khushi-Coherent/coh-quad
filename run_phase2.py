@@ -16,7 +16,7 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Phase 2 — discovery & backend website scraping"
+        description="Phase 2 — fast discovery (name+domain) or legacy discovery+scrape"
     )
     parser.add_argument(
         "query",
@@ -32,6 +32,11 @@ def main() -> None:
     parser.add_argument("--mock", action="store_true", help="Use mock discovery (no search)")
     parser.add_argument("--live", action="store_true", help="Force live (USE_MOCK_DATA=false)")
     parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Legacy Phase 2: full discovery JSON + optional website scrape",
+    )
+    parser.add_argument(
         "--no-scrape",
         action="store_true",
         help="Skip backend website fetch for top candidates",
@@ -39,9 +44,9 @@ def main() -> None:
     parser.add_argument(
         "--max-scrape",
         type=int,
-        default=60,
+        default=80,
         metavar="N",
-        help="Max candidate sites to scrape (default 60, for 40-50 final companies)",
+        help="Max candidate sites to scrape (default 80; tiered depth by confidence)",
     )
     args = parser.parse_args()
 
@@ -60,13 +65,20 @@ def main() -> None:
     warnings = validate_live_settings(settings)
     print_run_banner(settings, warnings)
 
+    use_fast = not args.legacy
     manifest = run_phase2_sync(
         args.query,
         settings,
         phase1_plan_path=args.from_plan,
         scrape_websites=not args.no_scrape,
         max_scrape=max(1, args.max_scrape),
+        fast_discovery=use_fast,
     )
+    if use_fast:
+        print(f"\n=== Phase 2 fast complete ===")
+        print(f"  Companies: {manifest.get('company_count', 0)}")
+        print(f"  Output: {manifest.get('output_path')}")
+        return
     print_phase2_summary(manifest)
 
 

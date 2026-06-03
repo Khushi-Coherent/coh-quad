@@ -147,37 +147,65 @@ def _search_sync(query: str, max_results: int, *, region: str = "wt-wt") -> list
 
     ensure_outbound_proxies(log_print=_search_print)
     backend = ddgs_backend_param()
-    worker_count = int(os.getenv("DDG_WORKER_COUNT", "0") or "0")
+    try:
+        worker_count = int(os.getenv("DDG_WORKER_COUNT", "0") or "0")
+    except ValueError:
+        worker_count = 0
+    try:
+        worker_cap = int(os.getenv("DDG_WORKER_MAX", "4") or "4")
+    except ValueError:
+        worker_cap = 4
+    if worker_count > 0:
+        worker_count = min(worker_count, max(1, worker_cap))
 
     rows: list[DuckResult] = []
     seen: set[str] = set()
     label = f"ddgs_{backend.replace(',', '_')}"
     items: list | None = None
+    pool_failed = False
 
-    # CHANGED: ddg worker pool — isolated processes when DDG_WORKER_COUNT > 0
     if worker_count > 0:
         try:
             from vendor_intel.clients.ddg_worker_pool import get_ddg_pool
 
-            pool_backend = os.getenv("DDGS_BACKENDS", backend).strip() or backend
+            pool_backend = (
+                os.getenv("DDG_POOL_BACKENDS", "").strip()
+                or os.getenv("DDGS_BACKENDS", backend).strip()
+                or backend
+            )
+            pool_min = float(
+                os.getenv("DDG_POOL_DELAY_MIN", os.getenv("DDG_REQUEST_DELAY_MIN", "1.0"))
+            )
+            pool_max = float(
+                os.getenv("DDG_POOL_DELAY_MAX", os.getenv("DDG_REQUEST_DELAY_MAX", "2.5"))
+            )
             pool = get_ddg_pool(
                 n_workers=worker_count,
-                min_delay=float(os.getenv("DDG_REQUEST_DELAY_MIN", "3.0")),
-                max_delay=float(os.getenv("DDG_REQUEST_DELAY_MAX", "8.0")),
+                min_delay=pool_min,
+                max_delay=pool_max,
                 backend=pool_backend,
                 timeout=_ddgs_timeout(),
                 region=region,
             )
             raw_results = pool.search(query, max_results=max_results)
-            items = raw_results if raw_results else None
+            if raw_results:
+                items = raw_results
         except Exception as exc:
+            pool_failed = True
             _search_print(
                 f"DDG worker pool failed (workers={worker_count}): "
                 f"{type(exc).__name__}: {exc}"
             )
             items = None
 
-    # CHANGED: ddg worker pool — fall back to main ddgs path when pool returns nothing
+    skip_inthread = os.getenv("DDG_SKIP_INTHREAD_AFTER_POOL_FAIL", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if items is None and pool_failed and skip_inthread:
+        return rows
+
     if items is None:
         wait_before_ddg_https_request()
         try:

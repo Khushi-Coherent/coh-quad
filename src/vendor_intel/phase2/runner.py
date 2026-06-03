@@ -230,16 +230,23 @@ async def _scrape_entities(
                 "pages_fetched": 0,
             }
             try:
-                # Pass geo so Phase 2 scrapes India-specific pages (e.g. apple.com/in)
                 _geo_hint = str(geo).strip().lower() if geo else ""
+                conf = float(getattr(entity, "verification_confidence", 0) or 0)
+                hits_n = int(entity.discovery_count or 0)
+                if conf >= 0.85 or hits_n >= 8 or is_registry_company(entity.canonical_name):
+                    max_pages, max_chars, max_lines = 6, 2800, 25
+                elif conf >= 0.6 or hits_n >= 4:
+                    max_pages, max_chars, max_lines = 2, 1200, 12
+                else:
+                    max_pages, max_chars, max_lines = 1, 500, 8
                 profile = await scrape_company_website(
                     entity.primary_domain, mode="profile", geo_hint=_geo_hint
                 )
                 corp_intel = await gather_corporate_intel(
                     entity.primary_domain,
-                    max_lines=25,
-                    max_chars=2800,
-                    max_pages=6,
+                    max_lines=max_lines,
+                    max_chars=max_chars,
+                    max_pages=max_pages,
                     geo_hint=_geo_hint,
                 )
             except Exception as exc:
@@ -324,13 +331,24 @@ async def run_phase2(
     phase1_plan_path: str | Path | None = None,
     scrape_websites: bool = True,
     max_scrape: int = 35,
+    fast_discovery: bool = False,
+    max_companies: int = 150,
 ) -> dict[str, Any]:
     """
     Phase 2 exit criteria:
-    - Run discovery for all funnel + discovery prompts (from Phase 1 plan or fresh compile)
-    - Tag funnel_level on hits; aggregate funnel_levels_seen per candidate
-    - Optional backend website scrape for top candidates (L3 prep)
+    - fast_discovery=True: search only → [{name, domain}] (no scrape, no smart_crawl)
+    - fast_discovery=False: legacy discovery + optional ddgs scrape + full manifest
     """
+    if fast_discovery:
+        from vendor_intel.phase2.discovery_fast import run_phase2_fast
+
+        return await run_phase2_fast(
+            query,
+            settings,
+            phase1_plan_path=phase1_plan_path,
+            max_companies=max_companies,
+        )
+
     from vendor_intel.placeholders.load_keys import apply_env_overrides
 
     apply_env_overrides()
@@ -408,11 +426,23 @@ async def run_phase2(
     if not is_mock_run(settings) and entities:
         from vendor_intel.discovery.company_verify import verify_company_name
         from vendor_intel.discovery.candidate_pool import ensure_minimum_candidates
+        from vendor_intel.discovery.entity_scoring import rank_entity_for_verification
 
         geo_v = (scope.get("geographies") or ["global"])[0]
         market_v = str(scope.get("market") or query)
-        cap = min(len(entities), min(settings.verify_top_candidates, 80))
-        for ent in entities[:cap]:
+        ranked = sorted(
+            entities,
+            key=lambda e: rank_entity_for_verification(e, scope=scope),
+            reverse=True,
+        )
+        verify_cap = min(len(ranked), settings.verify_top_candidates)
+        print(
+            f"  [phase2] Verifying top {verify_cap} of {len(ranked)} candidates "
+            f"(ranked by discovery strength)",
+            flush=True,
+        )
+        verified_names: set[str] = set()
+        for ent in ranked[:verify_cap]:
             vr = await verify_company_name(
                 ent.canonical_name,
                 geo=geo_v,
@@ -429,17 +459,30 @@ async def run_phase2(
                     "sample_urls": vr.sample_urls,
                 }
             )
-            for ent in entities:
-                if ent.canonical_name.lower() == vr.name.strip().lower():
-                    ent.verification_confidence = float(vr.confidence)
-                    break
+            ent.verification_confidence = float(vr.confidence)
+            verified_names.add(ent.canonical_name.lower())
+
+        for ent in ranked[verify_cap:]:
+            if ent.canonical_name.lower() in verified_names:
+                continue
+            base_conf = min(0.55, 0.2 + ent.discovery_count * 0.06)
+            verification_report.append(
+                {
+                    "name": ent.canonical_name,
+                    "verdict": "likely_real" if ent.discovery_count >= 3 else "unclear",
+                    "confidence": round(base_conf, 2),
+                    "reason": "unverified_ranked_lower",
+                    "sample_urls": [],
+                }
+            )
+            ent.verification_confidence = base_conf
 
         target_solid = getattr(settings, "target_solid_companies", 50)
         entities, pool_warnings = ensure_minimum_candidates(
-            entities,
+            ranked,
             verification_report,
             target_solid=target_solid,
-            max_pool=max(target_solid + 25, 75),
+            max_pool=max(target_solid + 30, 100),
             scope=scope,
         )
         warnings.extend(pool_warnings)

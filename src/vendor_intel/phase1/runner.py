@@ -80,7 +80,16 @@ async def run_phase1(query: str, settings: Settings | None = None) -> dict[str, 
         from vendor_intel.clients.host_reachability import print_connectivity_report
         from vendor_intel.clients.searxng import searxng_ping_any, searxng_urls
 
-        smoke_cap = max(0, int(getattr(settings, "phase1_smoke_max_prompts", 4) or 0))
+        geo = (config.scope.get("geographies") or ["global"])[0]
+        from vendor_intel.pipeline.geo_limits import is_global_geography, pipeline_limits
+
+        lim = pipeline_limits(settings, recall=False, country=str(geo))
+        smoke_cap = max(0, int(lim["smoke_prompts"]))
+        if is_global_geography(str(geo)) and smoke_cap > 0:
+            print(
+                f"  [phase1] Global smoke test: up to {smoke_cap} prompts",
+                flush=True,
+            )
         if smoke_cap == 0:
             print(
                 "  [phase1] Search smoke test skipped (PHASE1_SMOKE_MAX_PROMPTS=0) — plan only",
@@ -96,7 +105,6 @@ async def run_phase1(query: str, settings: Settings | None = None) -> dict[str, 
             )
         else:
             print_connectivity_report()
-        geo = (config.scope.get("geographies") or ["global"])[0]
         market = str(config.scope.get("market") or "")
         search_topic = str(config.scope.get("search_topic") or market)
         ddg_backend = duckduckgo_backend_name()

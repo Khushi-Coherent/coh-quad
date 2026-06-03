@@ -177,15 +177,18 @@ search:
   ddg_worker_count: 2
   ddg_request_delay_min: 3.0
   ddg_request_delay_max: 8.0
-  widen_if_unique_entities_lt: 45
+  widen_if_unique_entities_lt: 180
+  yield_stop_threshold: 0.08
+  low_yield_consecutive: 8
+  discovery_yield_min_unique: 120
 
 discovery:
   prompt_count: 12
-  target_unique_companies: 170
-  target_solid_companies: 65
-  volume_prompt_count: 42
-  widen_loop_max: 5
-  verify_top_candidates: 120
+  target_unique_companies: 250
+  target_solid_companies: 120
+  volume_prompt_count: 40
+  widen_loop_max: 2
+  verify_top_candidates: 80
 
 news:
   providers: [duckduckgo_news, google_alerts, rss]
@@ -207,16 +210,16 @@ freshness:
 
 research:
   min_final_count: 50
-  max_final_count: 70
-  target_solid_companies: 65
+  max_final_count: 200
+  target_solid_companies: 120
   tier_b_enabled: true
   never_pad: true
 
 validation:
-  max_validation_entities: 120
+  max_validation_entities: 100
   fast_validation: true
-  parallel_workers: 5
-  max_hits_per_query: 4
+  parallel_workers: 10
+  max_hits_per_query: 5
   agentic_validation: true
   agentic_max_entities: 40
   agentic_batch_size: 8

@@ -1,12 +1,12 @@
 """
-Adaptive discovery — query yield tracking, sub-sector diversity, mutation.
+Adaptive discovery — yield tracking, query cache, sector-tree expansion.
 
-Precision-first: prioritizes queries that yield valid company names,
-mutates low-yield queries with intent suffixes (never listicle phrasing).
+Stop on low query productivity (not raw company count alone).
 """
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass, field
 
 from vendor_intel.discovery.discovery_query_quality import (
@@ -15,7 +15,6 @@ from vendor_intel.discovery.discovery_query_quality import (
 )
 from vendor_intel.funnel.prompt_builder import _q, geo_search_label, refine_search_topic
 
-# Intent suffixes for mutation (never "top", "best", "list")
 _MUTATION_SUFFIXES: tuple[str, ...] = (
     "headquarters official website",
     "corporate site GMP certified",
@@ -36,6 +35,40 @@ _SUB_SECTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
     "general": (),
 }
 
+_HIGH_YIELD_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
+    "api_manufacturers": (
+        ("bulk drug manufacturers", "GMP official site"),
+        ("active pharmaceutical ingredients", "manufacturer"),
+        ("API GMP plants", "corporate website"),
+        ("API exporters", "WHO GMP certified"),
+    ),
+    "cdmo": (
+        ("contract manufacturing organization", "GMP"),
+        ("third party pharma manufacturing", "CDMO"),
+        ("CMO pharmaceutical", "official website"),
+    ),
+    "exporters": (
+        ("pharmaceutical export company", "corporate site"),
+        ("WHO GMP pharma exporter", "official"),
+    ),
+    "manufacturers": (
+        ("formulation pharmaceutical", "manufacturer official"),
+        ("finished dosage forms", "manufacturer"),
+    ),
+    "distributors": (
+        ("pharmaceutical wholesale distributor", "authorized"),
+        ("C&F pharma agent", "official firm"),
+    ),
+    "biotech": (
+        ("biosimilar manufacturer", "official site"),
+        ("biotech pharma pipeline", "company"),
+    ),
+}
+
+
+def query_cache_key(text: str) -> str:
+    return " ".join((text or "").lower().split())
+
 
 def infer_sub_sector(query_text: str, prompt_id: str = "") -> str:
     low = f"{query_text} {prompt_id}".lower()
@@ -48,7 +81,6 @@ def infer_sub_sector(query_text: str, prompt_id: str = "") -> str:
 
 
 def mutate_low_yield_query(query: str, attempt: int = 0) -> str:
-    """Rewrite a weak query with an intent suffix — not listicle keywords."""
     base = sanitize_discovery_query(query)
     if not base:
         return ""
@@ -68,40 +100,32 @@ def sub_sector_query_pool(
     *,
     count: int = 2,
 ) -> list[dict[str, str]]:
-    """Generate 2–3 extra queries for an under-covered sub-sector."""
     g = geo_search_label(geo)
     topic = refine_search_topic(market, geo)
     templates: dict[str, list[str]] = {
         "manufacturers": [
             _q(topic, "manufacturer", g, "formulation", "official", "site"),
             _q(topic, "manufacturing", g, "corporate", "website"),
-            _q("formulation", topic, g, "GMP", "certified"),
         ],
         "api_manufacturers": [
             _q("API manufacturers", g, topic, "GMP", "official", "site"),
             _q("bulk drug", "API", "producer", g, "plant"),
-            _q("active pharmaceutical ingredient", g, "manufacturer"),
         ],
         "cdmo": [
             _q("contract manufacturing", topic, g, "GMP", "CDMO"),
             _q("CDMO", topic, g, "official", "website"),
-            _q(topic, "contract manufacturer", g, "ISO", "certified"),
         ],
         "exporters": [
             _q(topic, "exporter", g, "WHO", "GMP", "certified"),
-            _q("pharmaceutical export", g, "company", "corporate", "site"),
         ],
         "distributors": [
             _q("authorized", topic, "distributor", g, "firm", "official"),
-            _q(topic, "wholesale", "distributor", g, "corporate"),
         ],
         "biotech": [
             _q("biotech", topic, g, "R&D", "pipeline"),
-            _q(topic, "biosimilar", g, "company", "official"),
         ],
         "general": [
             _q(topic, g, "headquarters", "corporate", "website"),
-            _q(topic, "company", g, "official", "site"),
         ],
     }
     rows: list[dict[str, str]] = []
@@ -131,15 +155,20 @@ class QueryMetrics:
 
     @property
     def yield_score(self) -> float:
-        return self.validated_companies / max(self.raw_hits, 1)
+        return self.unique_companies / max(self.raw_hits, 1)
 
 
 @dataclass
 class QueryYieldTracker:
-    """Per-query and per-sub-sector metrics for one discovery run."""
+    """Per-query yield memory + rolling window for smart stop."""
 
     by_query: dict[str, QueryMetrics] = field(default_factory=dict)
     sector_validated: dict[str, int] = field(default_factory=dict)
+    sector_yield_samples: dict[str, list[float]] = field(default_factory=dict)
+    recent_yields: deque[float] = field(default_factory=lambda: deque(maxlen=8))
+    seen_queries: set[str] = field(default_factory=set)
+    # First prompt id that ran each exact query text (for skip logging)
+    searched_query_sources: dict[str, str] = field(default_factory=dict)
 
     def record(
         self,
@@ -150,7 +179,8 @@ class QueryYieldTracker:
         raw_hits: int,
         unique_added: int,
         validated_added: int,
-    ) -> None:
+    ) -> float:
+        """Returns per-prompt yield ratio (new unique / raw hits)."""
         key = query_id or query[:40]
         m = self.by_query.get(key)
         if m is None:
@@ -164,32 +194,58 @@ class QueryYieldTracker:
                 self.sector_validated.get(sub_sector, 0) + validated_added
             )
 
+        ratio = unique_added / max(raw_hits, 1)
+        self.recent_yields.append(ratio)
+        samples = self.sector_yield_samples.setdefault(sub_sector, [])
+        samples.append(ratio)
+        if len(samples) > 12:
+            del samples[:-12]
+        return ratio
+
+    def sector_avg_yield(self, sector: str) -> float:
+        samples = self.sector_yield_samples.get(sector) or []
+        if not samples:
+            return 0.5
+        return sum(samples) / len(samples)
+
+    def should_stop_on_yield(
+        self,
+        unique_count: int,
+        *,
+        min_unique: int = 120,
+        threshold: float = 0.08,
+        window: int = 8,
+        min_prompts_run: int = 15,
+        prompts_run: int = 0,
+    ) -> bool:
+        """Stop when recent queries are unproductive (not merely high unique count)."""
+        if prompts_run < min_prompts_run:
+            return False
+        if unique_count < min_unique:
+            return False
+        if len(self.recent_yields) < window:
+            return False
+        avg = sum(self.recent_yields) / len(self.recent_yields)
+        return avg < threshold
+
     def priority_for_prompt(self, prompt: dict[str, str]) -> float:
-        """Higher = run sooner. Boost weak sub-sectors; deprioritize saturated ones."""
         text = str(prompt.get("text") or "")
         pid = str(prompt.get("id") or "")
         sector = str(prompt.get("sub_sector") or infer_sub_sector(text, pid))
-        base = 1.0
+        base = self.sector_avg_yield(sector) * 4.0
 
         sector_count = self.sector_validated.get(sector, 0)
         if sector_count < 5:
-            base += 2.0
-        elif sector_count > 10:
-            base -= 1.5
+            base += 1.5
+        elif sector_count > 12:
+            base -= 1.0
 
         m = self.by_query.get(pid)
-        if m:
-            if m.validated_companies >= 10:
-                base -= 1.0
-            elif m.yield_score < 0.2 and m.raw_hits >= 5:
-                base -= 2.0
-            elif 0.2 <= m.yield_score <= 0.4:
-                base += 0.5
-            elif m.yield_score > 0.4:
-                base += 1.0
+        if m and m.raw_hits >= 3:
+            base += m.yield_score * 2.0
 
-        if prompt.get("level") == "mutation":
-            base += 0.3
+        if prompt.get("level") == "sector_tree":
+            base += 0.5
         return base
 
     def prioritize(self, prompts: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -199,11 +255,43 @@ class QueryYieldTracker:
             reverse=True,
         )
 
-    def low_yield_queries(self, *, max_items: int = 5) -> list[QueryMetrics]:
+    def expansion_prompts_for_sector(
+        self,
+        sector: str,
+        geo: str,
+        *,
+        seen: set[str],
+        max_new: int = 4,
+    ) -> list[dict[str, str]]:
+        """Dynamic expansion when a sector query had high yield."""
+        g = geo_search_label(geo)
+        templates = _HIGH_YIELD_EXPANSIONS.get(sector, ())
+        out: list[dict[str, str]] = []
+        for i, parts in enumerate(templates):
+            if len(out) >= max_new:
+                break
+            text = sanitize_discovery_query(_q(*(*parts, g)))
+            if not text:
+                continue
+            key = query_cache_key(text)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "id": f"HX{i}_{sector[:4]}",
+                    "level": "expansion",
+                    "text": text,
+                    "sub_sector": sector,
+                }
+            )
+        return out
+
+    def low_yield_queries(self, *, max_items: int = 3) -> list[QueryMetrics]:
         weak = [
             m
             for m in self.by_query.values()
-            if m.raw_hits >= 3 and m.yield_score < 0.2
+            if m.raw_hits >= 5 and m.yield_score < 0.15
         ]
         weak.sort(key=lambda m: m.yield_score)
         return weak[:max_items]
@@ -211,7 +299,7 @@ class QueryYieldTracker:
     def undercovered_sectors(self, *, target: int = 5) -> list[str]:
         seen = set(_SUB_SECTOR_KEYWORDS) - {"general"}
         out = [s for s in seen if self.sector_validated.get(s, 0) < target]
-        out.sort(key=lambda s: self.sector_validated.get(s, 0))
+        out.sort(key=lambda s: self.sector_avg_yield(s), reverse=True)
         return out
 
     def summary(self) -> list[dict]:
@@ -229,3 +317,9 @@ class QueryYieldTracker:
                 }
             )
         return rows
+
+    def sector_yield_memory(self) -> dict[str, float]:
+        return {
+            s: round(self.sector_avg_yield(s), 3)
+            for s in self.sector_yield_samples
+        }

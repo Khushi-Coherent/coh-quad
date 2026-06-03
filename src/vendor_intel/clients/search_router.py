@@ -22,6 +22,25 @@ from vendor_intel.mock.fixtures import is_mock_run
 _probe_printed = False
 
 
+def _geo_suffix(geo: str) -> str:
+    """Space-prefixed geography for appending to queries (never strip the leading space)."""
+    g = (geo or "").strip()
+    if not g or g.lower() == "global":
+        return ""
+    return f" {g}"
+
+
+def _backup_hit_threshold(*, discovery_mode: bool, validation_mode: bool, default_min: int) -> int:
+    if validation_mode:
+        return 1
+    if discovery_mode:
+        try:
+            return max(1, int(os.getenv("DISCOVERY_MIN_BEFORE_SEARXNG", "2") or "2"))
+        except ValueError:
+            return 2
+    return default_min
+
+
 @dataclass
 class SearchResult:
     title: str
@@ -30,16 +49,23 @@ class SearchResult:
     backend: str
 
 
-def _query_variants(query: str, market: str, geo: str, *, validation_mode: bool = False) -> list[str]:
+def _query_variants(
+    query: str,
+    market: str,
+    geo: str,
+    *,
+    validation_mode: bool = False,
+    discovery_mode: bool = False,
+) -> list[str]:
     base = query.strip()
-    if validation_mode:
+    if validation_mode or discovery_mode:
         return [base] if base else []
+
     variants = [base]
-    tail = f" {geo}".strip() if geo and geo.lower() != "global" else ""
+    tail = _geo_suffix(geo)
     if market and market.lower() not in base.lower():
         variants.append(f"{market}{tail}".strip())
-    if not validation_mode:
-        variants.extend([f"list of {base}", f"top {base}"])
+    variants.extend([f"list of {base}", f"top {base}"])
     seen: set[str] = set()
     out: list[str] = []
     for v in variants:
@@ -48,7 +74,7 @@ def _query_variants(query: str, market: str, geo: str, *, validation_mode: bool 
             continue
         seen.add(key)
         out.append(v)
-    return out[:2 if validation_mode else 4]
+    return out[:4]
 
 
 def _log(msg: str) -> None:
@@ -62,9 +88,13 @@ def _env_true(name: str, default: bool = False) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
-def skip_ddgs() -> bool:
+def skip_ddgs(*, discovery_mode: bool = False) -> bool:
     """Skip ddgs package (use router fallbacks only)."""
-    return _env_true("SKIP_DDGS") or _env_true("SKIP_DUCKDUCKGO")
+    if _env_true("SKIP_DDGS") or _env_true("SKIP_DUCKDUCKGO"):
+        return True
+    if discovery_mode and _env_true("DISCOVERY_SKIP_DDGS"):
+        return True
+    return False
 
 
 def search_fallbacks_enabled() -> bool:
@@ -103,7 +133,7 @@ class FreeSearchRouter:
         self._prefer_searxng = prefer in ("1", "true", "yes") or (
             prefer not in ("0", "false", "no") and self._searxng_up
         )
-        self._skip_ddgs = skip_ddgs()
+        self._skip_ddgs = skip_ddgs(discovery_mode=False)
 
     async def _try_searxng(
         self,
@@ -190,7 +220,19 @@ class FreeSearchRouter:
             fetch_n = max(self._num * 2, 20)
             target = fetch_n
         mock = is_mock_run(self._settings)
-        q_variants = _query_variants(query, market, geo, validation_mode=validation_mode)
+        skip_ddgs_this = skip_ddgs(discovery_mode=discovery_mode)
+        backup_min = _backup_hit_threshold(
+            discovery_mode=discovery_mode,
+            validation_mode=validation_mode,
+            default_min=self._min,
+        )
+        q_variants = _query_variants(
+            query,
+            market,
+            geo,
+            validation_mode=validation_mode,
+            discovery_mode=discovery_mode,
+        )
         skip_bing = _env_true("SKIP_BING_HTML")
 
         async def _try_bing_html(force: bool = False) -> None:
@@ -214,7 +256,7 @@ class FreeSearchRouter:
                     add("bing_html", r.title, r.link, r.snippet)
 
         async def _try_ddgs() -> None:
-            if mock or self._skip_ddgs or len(out) >= target or not duckduckgo_available():
+            if mock or skip_ddgs_this or len(out) >= target or not duckduckgo_available():
                 return
             max_ddgs_variants = 2 if discovery_mode else (1 if validation_mode else 2)
             for i, q in enumerate(q_variants[:max_ddgs_variants]):
@@ -231,21 +273,23 @@ class FreeSearchRouter:
 
         use_fallbacks = search_fallbacks_enabled() and not mock
 
-        if self._skip_ddgs:
+        if skip_ddgs_this:
             if use_fallbacks:
                 await _try_bing_html()
-                if len(out) < self._min and self._searx_urls and (
-                    self._searxng_up or self._searxng_tcp
+                if (
+                    len(out) < backup_min
+                    and self._searx_urls
+                    and (self._searxng_up or self._searxng_tcp)
                 ):
                     _log("Fallback: SearXNG")
                     await self._try_searxng(q_variants, out, seen, target, fetch_n)
-                if len(out) < self._min and skip_bing:
+                if len(out) < backup_min and skip_bing:
                     await _try_bing_html(force=True)
         else:
-            if use_fallbacks and self._prefer_searxng and self._searxng_up and len(out) < self._min:
+            if use_fallbacks and self._prefer_searxng and self._searxng_up and len(out) < backup_min:
                 await self._try_searxng(q_variants, out, seen, target, fetch_n)
             await _try_ddgs()
-            if use_fallbacks and len(out) < self._min:
+            if use_fallbacks and len(out) < backup_min:
                 if skip_bing:
                     _log("Fallback: Bing HTML (ddgs returned few results)")
                     await _try_bing_html(force=True)
@@ -253,7 +297,7 @@ class FreeSearchRouter:
                     await _try_bing_html()
             if (
                 use_fallbacks
-                and len(out) < self._min
+                and len(out) < backup_min
                 and self._searx_urls
                 and (self._searxng_up or self._searxng_tcp)
                 and not self._prefer_searxng
@@ -266,10 +310,15 @@ class FreeSearchRouter:
             for row in await wikipedia_search(query, max_results=self._num, geo=geo):
                 add("wikipedia", row.title, row.link, row.snippet)
 
-        if not mock and len(out) < self._min:
-            tips: list[str] = [
-                f"try DDGS_BACKENDS=auto and DDGS_TIMEOUT=30 (current backend={ddgs_backend_param()!r})",
-            ]
+        if not mock and len(out) < backup_min:
+            tips: list[str] = []
+            if not skip_ddgs_this:
+                tips.append(
+                    f"try DDGS_BACKENDS=bing,mojeek and DDGS_TIMEOUT=30 "
+                    f"(current backend={ddgs_backend_param()!r})"
+                )
+            if skip_ddgs_this:
+                tips.append("discovery uses Bing HTML first (DISCOVERY_SKIP_DDGS or SKIP_DDGS)")
             if use_fallbacks:
                 if self._searxng_tcp and not self._searxng_up:
                     tips.append("restart SearXNG: docker compose down && docker compose up -d")

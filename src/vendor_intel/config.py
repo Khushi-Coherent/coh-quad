@@ -85,18 +85,25 @@ class Settings(BaseSettings):
     groq_model: str = "llama-3.3-70b-versatile"
 
     # Quality thresholds
-    min_final_count: int = 30
-    max_final_count: int = 150
-    target_solid_companies: int = 60
+    min_final_count: int = Field(default=30, validation_alias="MIN_FINAL_COUNT")
+    max_final_count: int = Field(default=150, validation_alias="MAX_FINAL_COUNT")
+    target_solid_companies: int = Field(default=60, validation_alias="TARGET_SOLID_COMPANIES")
     min_distinct_domains_final: int = 3
     min_domains_per_gate: int = 1
     corporate_events_lookback_days: int = 7
     results_per_query: int = Field(default=25, validation_alias="RESULTS_PER_QUERY")
-    target_unique_companies: int = 120
-    volume_prompt_count: int = 25
-    widen_loop_max: int = 3
-    widen_if_unique_lt: int = 60
-    verify_top_candidates: int = 100
+    target_unique_companies: int = Field(
+        default=120, validation_alias="TARGET_UNIQUE_COMPANIES"
+    )
+    volume_prompt_count: int = Field(default=25, validation_alias="VOLUME_PROMPT_COUNT")
+    widen_loop_max: int = Field(default=3, validation_alias="WIDEN_LOOP_MAX")
+    widen_if_unique_lt: int = Field(default=60, validation_alias="WIDEN_IF_UNIQUE_LT")
+    verify_top_candidates: int = Field(default=100, validation_alias="VERIFY_TOP_CANDIDATES")
+    yield_stop_threshold: float = Field(default=0.08, validation_alias="YIELD_STOP_THRESHOLD")
+    low_yield_consecutive: int = Field(default=8, validation_alias="LOW_YIELD_CONSECUTIVE")
+    discovery_yield_min_unique: int = Field(
+        default=120, validation_alias="DISCOVERY_YIELD_MIN_UNIQUE"
+    )
     max_validation_entities: int = Field(default=60, validation_alias="MAX_VALIDATION_ENTITIES")
     phase3_fast_validation: bool = Field(default=True, validation_alias="PHASE3_FAST_VALIDATION")
     phase3_parallel_workers: int = Field(default=3, validation_alias="PHASE3_PARALLEL_WORKERS")
@@ -127,6 +134,47 @@ class Settings(BaseSettings):
     min_results_before_backup: int = Field(default=5, validation_alias="MIN_RESULTS_BEFORE_BACKUP")
     phase1_smoke_max_prompts: int = Field(
         default=4, validation_alias="PHASE1_SMOKE_MAX_PROMPTS"
+    )
+    phase1_global_smoke_max_prompts: int = Field(
+        default=10, validation_alias="PHASE1_GLOBAL_SMOKE_MAX_PROMPTS"
+    )
+    phase1_global_discovery_prompts: int = Field(
+        default=20, validation_alias="PHASE1_GLOBAL_DISCOVERY_PROMPTS"
+    )
+    pipeline_recall_mode: bool = Field(
+        default=False, validation_alias="PIPELINE_RECALL_MODE"
+    )
+    pipeline_min_export_confidence: float = Field(
+        default=0.55, validation_alias="PIPELINE_MIN_EXPORT_CONFIDENCE"
+    )
+    pipeline_profile: str = Field(
+        default="quality", validation_alias="PIPELINE_PROFILE"
+    )
+    pipeline_use_ssc: bool = Field(default=True, validation_alias="PIPELINE_USE_SSC")
+    pipeline_discover_max: int = Field(default=70, validation_alias="PIPELINE_DISCOVER_MAX")
+    pipeline_enrich_max: int = Field(default=50, validation_alias="PIPELINE_ENRICH_MAX")
+    pipeline_export_min_rows: int = Field(default=35, validation_alias="PIPELINE_EXPORT_MIN_ROWS")
+    pipeline_export_max_rows: int = Field(default=70, validation_alias="PIPELINE_EXPORT_MAX_ROWS")
+    pipeline_global_discover_max: int = Field(
+        default=120, validation_alias="PIPELINE_GLOBAL_DISCOVER_MAX"
+    )
+    pipeline_global_enrich_max: int = Field(
+        default=90, validation_alias="PIPELINE_GLOBAL_ENRICH_MAX"
+    )
+    pipeline_global_export_min_rows: int = Field(
+        default=55, validation_alias="PIPELINE_GLOBAL_EXPORT_MIN_ROWS"
+    )
+    pipeline_global_export_max_rows: int = Field(
+        default=100, validation_alias="PIPELINE_GLOBAL_EXPORT_MAX_ROWS"
+    )
+    pipeline_global_min_export_confidence: float = Field(
+        default=0.48, validation_alias="PIPELINE_GLOBAL_MIN_EXPORT_CONFIDENCE"
+    )
+    pipeline_global_min_quality: float = Field(
+        default=0.48, validation_alias="PIPELINE_GLOBAL_MIN_QUALITY"
+    )
+    pipeline_global_volume_prompt_count: int = Field(
+        default=36, validation_alias="PIPELINE_GLOBAL_VOLUME_PROMPT_COUNT"
     )
     # CHANGED: ddg worker pool
     ddg_worker_count: int = Field(default=0, validation_alias="DDG_WORKER_COUNT")
@@ -195,6 +243,14 @@ class Settings(BaseSettings):
             overrides["widen_if_unique_lt"] = search.get(
                 "widen_if_unique_entities_lt", 80
             )
+            if search.get("yield_stop_threshold") is not None:
+                overrides["yield_stop_threshold"] = float(search["yield_stop_threshold"])
+            if search.get("low_yield_consecutive") is not None:
+                overrides["low_yield_consecutive"] = int(search["low_yield_consecutive"])
+            if search.get("discovery_yield_min_unique") is not None:
+                overrides["discovery_yield_min_unique"] = int(
+                    search["discovery_yield_min_unique"]
+                )
             # CHANGED: ddg worker pool — yaml defaults (env DDG_* wins at runtime)
             if search.get("ddg_worker_count") is not None:
                 overrides["ddg_worker_count"] = int(search["ddg_worker_count"])

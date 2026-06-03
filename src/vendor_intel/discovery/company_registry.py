@@ -177,9 +177,14 @@ def _entity_blob(ent) -> str:
 
 
 def _matches_negative_keywords(text: str, scope: dict) -> bool:
+    import re
+
     for kw in scope.get("negative_keywords") or []:
         k = str(kw).strip().lower()
-        if len(k) >= 4 and k in text:
+        if len(k) < 4:
+            continue
+        # Word-boundary match — avoids "ethane" matching inside "ethylene"
+        if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", text):
             return True
     return False
 
@@ -192,17 +197,19 @@ def filter_scope_mismatches(entities: list, scope: dict) -> list:
         return entities
 
     kept = []
-    dropped = 0
+    dropped_names: list[str] = []
     for ent in entities:
         blob = _entity_blob(ent)
         if _matches_negative_keywords(blob, sc):
-            dropped += 1
+            dropped_names.append(getattr(ent, "canonical_name", "") or "?")
             continue
         kept.append(ent)
-    if dropped:
+    if dropped_names:
+        sample = ", ".join(dropped_names[:4])
+        extra = f" (+{len(dropped_names) - 4} more)" if len(dropped_names) > 4 else ""
         print(
-            f"  [discovery] Removed {dropped} candidates matching negative_keywords "
-            f"(wrong industry / junk for this query)",
+            f"  [phase2] Dropped {len(dropped_names)} company name(s) - scope negative_keywords "
+            f"(not duplicate searches): {sample}{extra}",
             flush=True,
         )
     return kept

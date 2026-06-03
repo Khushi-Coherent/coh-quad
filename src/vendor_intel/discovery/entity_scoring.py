@@ -6,7 +6,10 @@ Precision-first: extract → validate → score → add (never add on regex alon
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vendor_intel.models import Entity
 
 from vendor_intel.utils.domains import normalize_name
 
@@ -14,7 +17,7 @@ from vendor_intel.utils.domains import normalize_name
 ENTITY_ADD_THRESHOLD = 2
 ENTITY_ADD_THRESHOLD_LISTICLE = 4
 ENTITY_KEEP_THRESHOLD = 1
-ENTITY_KEEP_THRESHOLD_SINGLE_HIT = 2
+ENTITY_KEEP_THRESHOLD_SINGLE_HIT = 1
 
 _LEADING_MARKETING_RE = re.compile(
     r"^(?:trusted|leading|innovative|global|premier|reliable|renowned|"
@@ -267,7 +270,13 @@ def score_entity_candidate(
 
     dom = (domain or "").strip().lower()
     if dom and has_valid_candidate_domain(dom):
-        if domain_name_matches_brand(n, dom):
+        from vendor_intel.discovery.entity_extract import domain_to_brand_name
+
+        brand = domain_to_brand_name(dom).lower().replace(" ", "")
+        n_compact = n.lower().replace(" ", "")
+        if domain_name_matches_brand(n, dom) or (
+            brand and (brand == n_compact or brand in n_compact or n_compact in brand)
+        ):
             score += 2
         elif resolve_preferred_name(n, dom).lower() != n.lower():
             score -= 2
@@ -289,6 +298,30 @@ def passes_entity_score(score: int, *, origin: str = "unknown") -> bool:
     if origin in {"listicle_snippet", "snippet"}:
         return score >= ENTITY_ADD_THRESHOLD_LISTICLE
     return score >= ENTITY_ADD_THRESHOLD
+
+
+def rank_entity_for_verification(
+    entity: "Entity | Any",
+    *,
+    scope: dict[str, Any] | None = None,
+) -> float:
+    """Pre-verify ranking — verify top-scored candidates first."""
+    from vendor_intel.discovery.company_registry import is_registry_company
+
+    name = getattr(entity, "canonical_name", "") or ""
+    dom = getattr(entity, "primary_domain", "") or ""
+    hits = int(getattr(entity, "discovery_count", 0) or 0)
+
+    if is_registry_company(name, scope):
+        return 1.0
+    score = min(0.95, 0.25 + hits * 0.08)
+    if dom and len(dom) > 4:
+        score += 0.25
+    if hits >= 4:
+        score += 0.15
+    escore = score_entity_candidate(name, dom, occurrence_count=hits, scope=scope)
+    score += min(0.2, escore * 0.03)
+    return min(1.0, score)
 
 
 def passes_entity_keep_score(

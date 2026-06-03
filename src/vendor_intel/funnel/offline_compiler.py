@@ -108,6 +108,29 @@ def infer_ecosystem_functions(market: str, query: str) -> list[str]:
             "consulting firms",
             "distributors",
         ]
+    if any(
+        k in low
+        for k in (
+            "ethylene",
+            "polymer",
+            "petrochemical",
+            "chemical",
+            "bio-based",
+            "biobased",
+            "olefin",
+            "plastics",
+        )
+    ):
+        return [
+            "ethylene producers",
+            "petrochemical manufacturers",
+            "polymer producers",
+            "chemical distributors",
+            "bio-based chemical companies",
+            "plant operators",
+            "commodity traders",
+            "engineering contractors",
+        ]
     return list(_DEFAULT_ECOSYSTEM)
 
 
@@ -159,5 +182,8 @@ def build_offline_compiler_plan(
     funnel = build_generic_funnel_prompts(
         market, geo, industry_terms=scope.get("industry_terms")
     )
-    discovery = build_discovery_prompts(scope, query, funnel, llm_prompts=None)
+    from vendor_intel.pipeline.geo_limits import is_global_geography
+
+    max_p = 20 if is_global_geography(str(geo)) else 12
+    discovery = build_discovery_prompts(scope, query, funnel, max_prompts=max_p, llm_prompts=None)
     return scope, funnel, discovery

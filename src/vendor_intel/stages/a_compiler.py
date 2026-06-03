@@ -48,15 +48,18 @@ def _load_minimal_compiler_system() -> str:
 
 
 def _llm_failed(data: Any) -> bool:
+    """Legacy check — prefer compiler_payload_usable after coerce_compiler_payload."""
     if not isinstance(data, dict):
         return True
-    scope = data.get("scope")
-    if isinstance(scope, dict) and (
-        scope.get("market") or scope.get("ecosystem_functions")
-    ):
+    from vendor_intel.stages.compiler_coerce import compiler_payload_usable
+
+    if compiler_payload_usable(data):
         return False
     if data.get("error") or data.get("status") == "llm_failed":
         return True
+    scope = data.get("scope")
+    if isinstance(scope, dict) and scope.get("market"):
+        return False
     return True
 
 
@@ -143,126 +146,144 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
     user = f"User query:\n{query}\n"
     user_minimal = f"Query: {query}\nFill the JSON template for this market and geography."
 
+    from vendor_intel.placeholders.llm import opencode_model_chain
+    from vendor_intel.stages.compiler_coerce import (
+        coerce_compiler_payload,
+        compiler_payload_usable,
+        ensure_seed_companies,
+    )
+
     data: Any = {"status": "llm_failed"}
     last_err = ""
+    last_raw = ""
     consecutive_server_errors = 0
 
-    for attempt in range(2):
-        if attempt == 1 and consecutive_server_errors >= 1:
-            print("  [llm] Skipping extra API call after server error — using offline plan", flush=True)
+    if settings.llm_provider == "opencode":
+        models_to_try = opencode_model_chain(claude._resolve_model())[:4]
+    else:
+        models_to_try = [None]
+
+    compile_tries: list[tuple[bool, str | None]] = []
+    for use_minimal in (False, True):
+        for model in models_to_try:
+            compile_tries.append((use_minimal, model))
+    if not compile_tries:
+        compile_tries = [(False, None), (True, None)]
+
+    for call_idx, (use_minimal, model) in enumerate(compile_tries, start=1):
+        if consecutive_server_errors >= 2:
+            print("  [llm] Skipping further API calls after server errors", flush=True)
             break
-        use_minimal = attempt >= 1
         system = system_minimal if use_minimal else system_full
         prompt_user = user_minimal if use_minimal else user
-        model = _resolve_compile_model(settings, claude, attempt)
         max_tok = 2048 if use_minimal else 4096
         if model:
-            print(f"  [llm] Compile attempt {attempt + 1} model={model}", flush=True)
+            print(f"  [llm] Compile attempt {call_idx} model={model}", flush=True)
 
-        data = claude.complete_json(
+        raw_response = claude.complete_json(
             system, prompt_user, model=model, max_tokens=max_tok
         )
-        if not _llm_failed(data):
-            if data.get("_salvaged"):
-                print("  [llm] Recovered partial JSON from broken LLM response", flush=True)
+        if isinstance(raw_response, dict):
+            last_raw = str(raw_response.get("_raw_text") or raw_response.get("raw_preview") or "")
+
+        coerced = coerce_compiler_payload(raw_response, query, raw_text=last_raw or None)
+        if compiler_payload_usable(coerced):
+            data = coerced
+            if coerced.get("status") in ("llm_partial", "llm_repaired"):
+                print("  [llm] Repaired imperfect JSON — continuing with defaults", flush=True)
             break
 
-        raw_text = data.get("_raw_text") if isinstance(data, dict) else None
-        if raw_text:
-            try:
-                from vendor_intel.placeholders.llm import _extract_json, salvage_compiler_payload
-
-                salvaged = salvage_compiler_payload(str(raw_text))
-                if salvaged.get("scope"):
-                    data = {**salvaged, "status": "llm_partial", "_salvaged": True}
-                    print("  [llm] Salvaged scope from raw LLM text", flush=True)
-                    break
-                repaired = _extract_json(str(raw_text))
-                if isinstance(repaired, dict) and repaired.get("scope"):
-                    data = repaired
-                    print("  [llm] Recovered JSON via local repair", flush=True)
-                    break
-            except Exception:
-                pass
-
-        last_err = _llm_error_message(data)
+        last_err = _llm_error_message(raw_response)
+        if "http_401" in last_err or "model is disabled" in last_err.lower():
+            print("  [llm] Model unavailable — trying next", flush=True)
+            continue
         if "http_5" in last_err or "empty_response" in last_err:
             consecutive_server_errors += 1
-        logger.warning("LLM compile attempt %s failed: %s", attempt + 1, last_err)
-        if attempt < 1:
-            time.sleep(2.0 if consecutive_server_errors else 0.5)
+        logger.warning("LLM compile attempt %s failed: %s", call_idx, last_err)
+        time.sleep(0.5 if "http_5" not in last_err else 2.0)
 
-    scope: dict[str, Any] = {}
-    funnel_prompts: list[dict[str, str]] = []
-    discovery_prompts: list[dict[str, str]] = []
+    # Always coerce — fill scope.market, seeds, geo; never hard-fail on missing keys
+    data = coerce_compiler_payload(
+        data if isinstance(data, dict) else {},
+        query,
+        raw_text=last_raw or None,
+    )
+    scope = dict(data.get("scope") or {})
+    status = str(data.get("status") or "llm_repaired")
+    scope["scope_source"] = status if status.startswith("llm") else "llm_repaired"
+    funnel_prompts = _normalize_prompts(data.get("funnel_prompts") or [])
+    discovery_prompts = _normalize_prompts(
+        data.get("discovery_prompts") or [],
+        discovery_only=True,
+    )
+    ensure_seed_companies(scope, query)
 
-    if not _llm_failed(data):
-        scope = dict(data.get("scope") or {})
-        scope["scope_source"] = (
-            "llm_partial" if data.get("_salvaged") or data.get("status") == "llm_partial" else "llm"
-        )
-        funnel_prompts = _normalize_prompts(data.get("funnel_prompts") or [])
-        discovery_prompts = _normalize_prompts(
-            data.get("discovery_prompts") or data.get("prompts") or [],
-            discovery_only=True,
-        )
+    if not funnel_prompts or not discovery_prompts:
+        off_scope, off_funnel, off_disc = build_offline_compiler_plan(query, scope)
+        scope = {**off_scope, **scope}
+        funnel_prompts = funnel_prompts or off_funnel
+        discovery_prompts = discovery_prompts or off_disc
+        ensure_seed_companies(scope, query)
         print(
-            f"  [llm] Compiler OK ({settings.llm_provider} / {claude._resolve_model()}) — "
-            f"{len(funnel_prompts)} funnel + {len(discovery_prompts)} discovery prompts",
+            f"  [llm] Merged offline prompts ({len(funnel_prompts)} funnel, "
+            f"{len(discovery_prompts)} discovery)",
             flush=True,
         )
-    elif isinstance(data, dict) and isinstance(data.get("scope"), dict):
-        parsed_market, parsed_geo = parse_query_parts(query)
-        scope = {
-            "market": parsed_market,
-            "geographies": [parsed_geo],
-            "scope_source": "regex_fallback",
+
+    n_seeds = len(scope.get("seed_companies") or [])
+    print(
+        f"  [llm] Compiler ready ({settings.llm_provider} / {claude._resolve_model()}) — "
+        f"{n_seeds} seeds, {len(funnel_prompts)} funnel + {len(discovery_prompts)} discovery "
+        f"[{scope.get('scope_source')}]",
+        flush=True,
+    )
+
+    from vendor_intel.pipeline.geo_limits import is_global_geography, pipeline_limits
+
+    geo = (scope.get("geographies") or ["global"])[0]
+    if is_global_geography(str(geo)):
+        lim = pipeline_limits(settings, recall=False, country=str(geo))
+        max_disc = int(lim["discovery_prompts"])
+        from vendor_intel.funnel.discovery_prompts import build_discovery_prompts
+        from vendor_intel.discovery.volume_prompts import build_volume_prompts
+
+        discovery_prompts = build_discovery_prompts(
+            scope,
+            query,
+            funnel_prompts,
+            max_prompts=max_disc,
+            llm_prompts=discovery_prompts,
+        )
+        terms = scope.get("industry_terms") if isinstance(scope.get("industry_terms"), list) else []
+        eco = scope.get("ecosystem_functions") if isinstance(scope.get("ecosystem_functions"), list) else []
+        vol_extra = build_volume_prompts(
+            str(scope.get("market") or ""),
+            str(geo),
+            industry_terms=terms,
+            ecosystem_functions=eco,
+            max_prompts=min(14, max_disc),
+        )
+        funnel_texts = {
+            " ".join((fp.get("text") or "").lower().split()) for fp in funnel_prompts
         }
-        scope, funnel_prompts, discovery_prompts = _merge_partial_llm(scope, data, query)
+        seen: set[str] = set()
+        merged: list[dict[str, str]] = []
+        for p in discovery_prompts + vol_extra:
+            text = str(p.get("text") or "").strip()
+            key = " ".join(text.lower().split())
+            if not text or key in seen or key in funnel_texts:
+                continue
+            seen.add(key)
+            merged.append({**p, "text": text})
+        for i, row in enumerate(merged[:max_disc]):
+            row["id"] = f"P{i + 1}"
+        discovery_prompts = merged[:max_disc]
         print(
-            f"  [llm] Partial LLM scope; prompts from fallback merge. Last error: {last_err}",
-            flush=True,
-        )
-    else:
-        parsed_market, parsed_geo = parse_query_parts(query)
-        scope = {
-            "market": parsed_market,
-            "geographies": [parsed_geo],
-            "interpretation_summary": f"Market map: {parsed_market} in {parsed_geo}"
-            if parsed_geo != "global"
-            else f"Market map: {parsed_market}",
-            "scope_source": "regex_fallback",
-        }
-        print(
-            f"  [llm] Compiler API failed ({settings.llm_provider}) — building offline plan. "
-            f"Reason: {last_err}",
+            f"  [llm] Global plan: {len(discovery_prompts)} discovery prompts "
+            f"(target {max_disc})",
             flush=True,
         )
 
-    scope = enrich_scope_from_query(scope, query)
-    scope = normalize_run_scope(scope, query)
-
-    if not funnel_prompts or not discovery_prompts or not scope.get("ecosystem_functions"):
-        scope, funnel_prompts, discovery_prompts = build_offline_compiler_plan(query, scope)
-        n_seeds = len(scope.get("seed_companies") or [])
-        print(
-            f"  [llm] Offline plan: {len(scope.get('ecosystem_functions') or [])} roles, "
-            f"{n_seeds} seed companies, "
-            f"{len(funnel_prompts)} funnel + {len(discovery_prompts)} discovery prompts",
-            flush=True,
-        )
-        if n_seeds == 0:
-            print(
-                "  [llm] Tip: OpenCode returned empty — set OPENCODE_MODEL=nemotron-3-super-free in .env "
-                "and re-run Phase 1 for LLM seeds, or continue (Phase 2 still runs).",
-                flush=True,
-            )
-
-    if not scope.get("relevance_keywords"):
-        print(
-            "  [llm] Warning: scope missing relevance_keywords — offline/LLM merge issue",
-            flush=True,
-        )
     print(f"  [llm] Run scope: {scope_summary(scope)}", flush=True)
 
     raw = data if isinstance(data, dict) else {}

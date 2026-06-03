@@ -132,12 +132,28 @@ async def verify_company_name(
     ):
         return VerificationResult(clean, "not_company", 0.05, "title_pattern_junk", [])
 
+    from vendor_intel.discovery.company_registry import is_registry_company
+
+    if is_registry_company(clean):
+        return VerificationResult(
+            clean, "real_company", 0.9, "registry_skip_search", []
+        )
+
     if discovery_count >= 6:
         return VerificationResult(
             clean,
             "likely_real",
-            0.62,
+            0.72,
             "high_discovery_count_skip_search",
+            [],
+        )
+
+    if discovery_count >= 4:
+        return VerificationResult(
+            clean,
+            "likely_real",
+            0.65,
+            "multi_hit_skip_search",
             [],
         )
 

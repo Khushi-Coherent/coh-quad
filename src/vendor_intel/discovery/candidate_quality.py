@@ -439,13 +439,19 @@ def functions_from_hits(
 
 
 def merge_scope_with_global_junk(scope: dict[str, Any]) -> dict[str, Any]:
-    """CHANGED: phase2 quality fix — append global junk terms to scope negatives."""
+    """
+    Normalize scope for Phase 2+ without polluting LLM industry negatives.
+
+    Global junk tokens (company, market, phone, …) stay in default.yaml for
+    is_junk_candidate_name() only — not merged into negative_keywords, which
+    would drop real vendors via substring matches on names/domains.
+    """
     merged = dict(scope or {})
-    negatives = [str(k).strip().lower() for k in (merged.get("negative_keywords") or []) if k]
-    for kw in global_junk_negative_keywords():
-        if kw not in negatives:
-            negatives.append(kw)
-    merged["negative_keywords"] = negatives
+    merged["negative_keywords"] = [
+        str(k).strip().lower()
+        for k in (merged.get("negative_keywords") or [])
+        if k and str(k).strip()
+    ]
     return merged
 
 
@@ -525,35 +531,48 @@ def filter_junk_entities(
     scope = merge_scope_with_global_junk(scope)
     entities = filter_scope_mismatches(entities, scope)
 
+    from vendor_intel.utils.domains import company_dedupe_key
+
     kept: list[Entity] = []
     dropped = 0
     for ent in entities:
         dom = ent.primary_domain or ""
         if not dom:
+            ent_key = company_dedupe_key(ent.canonical_name)
             for h in hits:
-                if normalize_name(h.name_raw).lower() == normalize_name(ent.canonical_name).lower():
+                if company_dedupe_key(h.name_raw) == ent_key or (
+                    normalize_name(h.name_raw).lower()
+                    == normalize_name(ent.canonical_name).lower()
+                ):
                     dom = h.source_domain or domain_from_url(h.source_url) or ""
-                    if dom:
+                    if dom and has_valid_candidate_domain(dom):
+                        ent.primary_domain = dom
                         break
         if is_junk_candidate_name(ent.canonical_name, dom):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         if is_bad_phrase(ent.canonical_name):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         if dom and not has_valid_candidate_domain(dom):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         if not dom and not is_registry_company(ent.canonical_name, scope):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         # Phase 2 only needs basic plausibility — is_validation_ready_name is Phase 3
         # strict logic that incorrectly drops distributors, service providers, VARs, etc.
         if not is_plausible_company_name(ent.canonical_name, dom):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         if not is_valid_company(ent.canonical_name, dom, scope=scope):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         escore = score_entity_candidate(
             ent.canonical_name,
@@ -563,12 +582,15 @@ def filter_junk_entities(
         )
         if not passes_entity_keep_score(escore, discovery_count=int(ent.discovery_count or 1)):
             dropped += 1
+            dropped_names.append(ent.canonical_name)
             continue
         kept.append(ent)
     if dropped:
+        sample = ", ".join(dropped_names[:4])
+        extra = f" (+{len(dropped_names) - 4} more)" if len(dropped_names) > 4 else ""
         print(
-            f"  [phase2] Removed {dropped} junk candidates "
-            f"(generic names / media domains / blocklist)",
+            f"  [phase2] Dropped {dropped} junk company name(s) "
+            f"(listicle/generic/media - not duplicate queries): {sample}{extra}",
             flush=True,
         )
     return kept

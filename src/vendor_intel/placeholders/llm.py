@@ -19,10 +19,16 @@ OPENCODE_FALLBACK_MODELS = [
     m.strip()
     for m in os.getenv(
         "OPENCODE_FALLBACK_MODELS",
-        "deepseek-v4-flash-free",
+        "deepseek-v4-flash-free,big-pickle",
     ).split(",")
     if m.strip()
 ]
+
+
+def _opencode_skip_response_format(model: str) -> bool:
+    """Free Zen models often reject json_object / json_schema."""
+    m = (model or "").lower()
+    return any(x in m for x in ("deepseek", "nemotron", "free", "big-pickle"))
 
 DEFAULT_COMPILER_MODEL = "claude-sonnet-4-20250514"
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
@@ -237,7 +243,11 @@ def _opencode_complete(system: str, user: str, model: str, max_tokens: int) -> s
         msg = choice.get("message") or {}
         return _opencode_message_text(msg), str(choice.get("finish_reason") or "")
 
-    for extra in ({"response_format": {"type": "json_object"}}, {}):
+    if _opencode_skip_response_format(model):
+        extras: list[dict[str, Any]] = [{}, {"response_format": {"type": "json_object"}}]
+    else:
+        extras = [{"response_format": {"type": "json_object"}}, {}]
+    for extra in extras:
         try:
             text, finish = _call(token_budget, extra)
             if not text and finish == "length" and token_budget < 16384:
@@ -315,8 +325,8 @@ def llm_complete(
         return json.dumps({"error": str(e), "status": "llm_failed"})
 
 
-def opencode_models_for_attempt(attempt: int, primary: str | None = None) -> str:
-    """Rotate OpenCode models when the primary returns 500 or empty."""
+def opencode_model_chain(primary: str | None = None) -> list[str]:
+    """Ordered OpenCode models to try (primary first, then fallbacks)."""
     chain: list[str] = []
     if primary:
         chain.append(primary)
@@ -325,6 +335,12 @@ def opencode_models_for_attempt(attempt: int, primary: str | None = None) -> str
             chain.append(m)
     if not chain:
         chain = [OPENCODE_MODEL]
+    return chain
+
+
+def opencode_models_for_attempt(attempt: int, primary: str | None = None) -> str:
+    """Rotate OpenCode models when the primary returns 500 or empty."""
+    chain = opencode_model_chain(primary)
     return chain[attempt % len(chain)]
 
 
