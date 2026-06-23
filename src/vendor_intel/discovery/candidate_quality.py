@@ -535,6 +535,7 @@ def filter_junk_entities(
 
     kept: list[Entity] = []
     dropped = 0
+    dropped_names: list[str] = []
     for ent in entities:
         dom = ent.primary_domain or ""
         if not dom:

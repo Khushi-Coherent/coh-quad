@@ -42,6 +42,39 @@ def offline_seed_companies(market: str, query: str) -> list[dict[str, str]]:
             {"canonical_name": "Alkem Laboratories", "primary_domain": "alkemlabs.com", "company_function": "manufacturer"},
             {"canonical_name": "Mankind Pharma", "primary_domain": "mankindpharma.com", "company_function": "manufacturer"},
         ]
+    if any(k in low for k in ("atomic clock", "atomic timing", "frequency standard")):
+        return [
+            {"canonical_name": "Microchip Technology", "primary_domain": "microchip.com", "company_function": "manufacturer"},
+            {"canonical_name": "Microsemi", "primary_domain": "microsemi.com", "company_function": "manufacturer"},
+            {"canonical_name": "Safran", "primary_domain": "safran-group.com", "company_function": "manufacturer"},
+            {"canonical_name": "Orolia", "primary_domain": "orolia.com", "company_function": "manufacturer"},
+            {"canonical_name": "Spectratime", "primary_domain": "spectratime.com", "company_function": "manufacturer"},
+            {"canonical_name": "Excelitas Technologies", "primary_domain": "excelitas.com", "company_function": "manufacturer"},
+            {"canonical_name": "Stanford Research Systems", "primary_domain": "thinkSRS.com", "company_function": "manufacturer"},
+            {"canonical_name": "Symmetricom", "primary_domain": "microsemi.com", "company_function": "manufacturer"},
+        ]
+    if any(k in low for k in ("g-code", "gcode", "cnc simulation", "nc simulation", "cam software")):
+        return [
+            {"canonical_name": "CGTech", "primary_domain": "cgtech.com", "company_function": "manufacturer"},
+            {"canonical_name": "Siemens Digital Industries", "primary_domain": "sw.siemens.com", "company_function": "manufacturer"},
+            {"canonical_name": "Autodesk", "primary_domain": "autodesk.com", "company_function": "manufacturer"},
+            {"canonical_name": "Dassault Systemes", "primary_domain": "3ds.com", "company_function": "manufacturer"},
+            {"canonical_name": "Hexagon Manufacturing Intelligence", "primary_domain": "hexagonmi.com", "company_function": "manufacturer"},
+            {"canonical_name": "OPEN MIND Technologies", "primary_domain": "openmind-tech.com", "company_function": "manufacturer"},
+            {"canonical_name": "ModuleWorks", "primary_domain": "moduleworks.com", "company_function": "manufacturer"},
+            {"canonical_name": "NCSIMUL", "primary_domain": "sprutcam.com", "company_function": "manufacturer"},
+        ]
+    if any(k in low for k in ("wind", "distributed wind", "turbine", "renewable infrastructure")):
+        return [
+            {"canonical_name": "Vestas", "primary_domain": "vestas.com", "company_function": "manufacturer"},
+            {"canonical_name": "Siemens Gamesa", "primary_domain": "siemensgamesa.com", "company_function": "manufacturer"},
+            {"canonical_name": "GE Vernova", "primary_domain": "gevernova.com", "company_function": "manufacturer"},
+            {"canonical_name": "Nordex", "primary_domain": "nordex-online.com", "company_function": "manufacturer"},
+            {"canonical_name": "Goldwind", "primary_domain": "goldwind.com", "company_function": "manufacturer"},
+            {"canonical_name": "Envision Energy", "primary_domain": "envision-group.com", "company_function": "manufacturer"},
+            {"canonical_name": "Enercon", "primary_domain": "enercon.de", "company_function": "manufacturer"},
+            {"canonical_name": "Mingyang Smart Energy", "primary_domain": "myse.com.cn", "company_function": "manufacturer"},
+        ]
     return []
 
 
@@ -130,6 +163,80 @@ def infer_ecosystem_functions(market: str, query: str) -> list[str]:
             "plant operators",
             "commodity traders",
             "engineering contractors",
+        ]
+    if any(k in low for k in ("atomic clock", "atomic timing", "frequency standard", "cesium", "rubidium")):
+        return [
+            "atomic clock manufacturers",
+            "frequency standard OEMs",
+            "timing instrument suppliers",
+            "GNSS timing integrators",
+            "oscillator manufacturers",
+            "precision timing distributors",
+            "defense timing contractors",
+            "calibration service providers",
+        ]
+    if any(k in low for k in ("g-code", "gcode", "cnc simulation", "nc simulation", "cam software", "machining simulation")):
+        return [
+            "CNC simulation software vendors",
+            "CAM software developers",
+            "machine tool OEMs",
+            "post-processor providers",
+            "CNC integrators",
+            "manufacturing software distributors",
+            "digital twin platform vendors",
+            "machining technology suppliers",
+        ]
+    if any(k in low for k in ("wind", "turbine", "distributed energy", "renewable infrastructure", "microgrid")):
+        return [
+            "wind turbine manufacturers",
+            "distributed wind developers",
+            "renewable EPC contractors",
+            "grid integration firms",
+            "energy storage suppliers",
+            "wind farm operators",
+            "power electronics manufacturers",
+            "renewable project developers",
+        ]
+    if any(
+        k in low
+        for k in ("digital signage", "signage system", "dooh", "video wall", "narrowcasting")
+    ):
+        return [
+            "digital signage software vendors",
+            "signage CMS providers",
+            "media player manufacturers",
+            "LED display manufacturers",
+            "video wall system integrators",
+            "DOOH platform providers",
+            "interactive kiosk vendors",
+            "content management for displays",
+            "cloud signage platforms",
+            "digital menu board software",
+        ]
+    if any(
+        k in low
+        for k in (
+            "cladding",
+            "facade",
+            "façade",
+            "curtain wall",
+            "rainscreen",
+            "composite panel",
+            "building envelope",
+            "acp",
+        )
+    ):
+        return [
+            "ACP panel manufacturers",
+            "aluminium composite panel producers",
+            "rainscreen cladding system houses",
+            "curtain wall manufacturers",
+            "façade system integrators",
+            "ventilated facade suppliers",
+            "building envelope specialists",
+            "façade contractors",
+            "aluminium cladding distributors",
+            "facade fabricators",
         ]
     return list(_DEFAULT_ECOSYSTEM)
 

@@ -119,8 +119,8 @@ from vendor_intel.stages.b_discovery import run_discovery
 from vendor_intel.utils.dedupe import build_entities_from_hits
 from vendor_intel.utils.domains import company_dedupe_key, domain_from_url
 
-MAX_FAST_COMPANIES = 150
-MAX_FAST_COMPANIES_RECALL = 250
+MAX_FAST_COMPANIES = 280
+MAX_FAST_COMPANIES_RECALL = 320
 
 
 def normalize_domain(raw: str) -> str:
@@ -154,6 +154,17 @@ def hits_to_company_list(
                 f"but filter_junk_entities removed all — check domain/name matching",
                 flush=True,
             )
+
+    from vendor_intel.discovery.candidate_quality import (
+        build_prompt_function_map,
+        functions_from_hits,
+    )
+    from vendor_intel.discovery.company_registry import seed_function_for_name
+
+    prompts = list(getattr(state.config, "prompts", None) or []) + list(
+        getattr(state.config, "funnel_prompts", None) or []
+    )
+    prompt_map = build_prompt_function_map(prompts)
 
     by_domain: dict[str, dict[str, Any]] = {}
     for ent in entities:
@@ -189,17 +200,29 @@ def hits_to_company_list(
         if strict_junk and not recall_mode and not is_valid_company(name, dom, scope=scope):
             continue
 
+        primary_fn, _all_fns = functions_from_hits(
+            hits_for, prompt_map, entity_name=name
+        )
+        if not primary_fn or primary_fn == "unknown":
+            primary_fn = seed_function_for_name(name, scope) or primary_fn
         prev = by_domain.get(dom)
         score = ent.discovery_count
         src = _discovery_source_for_hits(hits_for)
         if not prev or score > prev.get("_score", 0):
-            by_domain[dom] = {"name": name, "domain": dom, "_score": score, "discovery_source": src}
+            by_domain[dom] = {
+                "name": name,
+                "domain": dom,
+                "_score": score,
+                "discovery_source": src,
+                "company_function": primary_fn or "unknown",
+            }
 
     rows = [
         {
             "name": v["name"],
             "domain": v["domain"],
             "discovery_source": v.get("discovery_source", "search"),
+            "company_function": v.get("company_function", "unknown"),
         }
         for v in by_domain.values()
     ]
@@ -267,10 +290,14 @@ async def run_phase2_fast(
 
         reset_network_search_state()
         await run_discovery(state, config, claude, settings, search_router=router)
+        geo = (scope.get("geographies") or ["global"])[0]
+        from vendor_intel.pipeline.geo_limits import pipeline_limits
+
+        lim = pipeline_limits(settings, recall=recall_mode, country=str(geo))
         cap = (
             MAX_FAST_COMPANIES_RECALL
             if recall_mode
-            else int(getattr(settings, "pipeline_discover_max", max_companies) or max_companies)
+            else int(lim["discover"])
         )
         companies = hits_to_company_list(
             state,

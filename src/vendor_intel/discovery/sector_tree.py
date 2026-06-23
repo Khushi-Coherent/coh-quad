@@ -21,8 +21,16 @@ def build_sector_tree_prompts(
     *,
     industry_terms: list[str] | None = None,
     max_prompts: int = 16,
+    scope: dict | None = None,
 ) -> list[dict[str, str]]:
     """Pharma/cyber subtree queries — higher unique yield than generic volume repeats."""
+    if scope and scope.get("value_chain_layers"):
+        from vendor_intel.funnel.market_understanding import build_sector_tree_from_market_map
+
+        dynamic = build_sector_tree_from_market_map(scope, geo, max_prompts=max_prompts)
+        if dynamic:
+            return dynamic
+
     g = geo_search_label(geo)
     topic = refine_search_topic(market, geo)
     terms = industry_terms or []
@@ -64,7 +72,7 @@ def build_sector_tree_prompts(
             _add(pid, text, sector)
     else:
         for i, sector in enumerate(
-            ("manufacturers", "exporters", "distributors", "cdmo", "integrators"), 1
+            ("manufacturers", "exporters", "distributors", "integrators"), 1
         ):
             _add(f"ST{i}a", _q(topic, sector.replace("_", " "), g, "official", "site"), sector)
             _add(f"ST{i}b", _q(topic, "company", g, "headquarters", "corporate"), sector)

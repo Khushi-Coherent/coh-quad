@@ -1,8 +1,10 @@
-# Local Vendor Intelligence SearXNG — mounted into Docker at /etc/searxng
-use_default_settings: true
+# Local Vendor Intelligence SearXNG — Bing only (Google/DDG engines CAPTCHA-block on many IPs)
+use_default_settings:
+  engines:
+    keep_only:
+      - bing
 
 server:
-  # Required for JSON/RSS API (otherwise /search?format=json returns 403)
   secret_key: "vendor-intel-local-change-me"
   limiter: false
   image_proxy: false
@@ -14,3 +16,7 @@ search:
     - html
     - json
     - rss
+
+engines:
+  - name: bing
+    disabled: false

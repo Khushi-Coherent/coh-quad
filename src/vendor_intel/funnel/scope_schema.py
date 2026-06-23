@@ -128,6 +128,20 @@ def normalize_run_scope(scope: dict[str, Any], query: str) -> dict[str, Any]:
     out["industry_terms"] = _clean_str_list(out.get("industry_terms"), max_items=8)
     out["industry_vertical"] = str(out.get("industry_vertical") or "").strip()
 
+    if out.get("market_definition"):
+        out["market_definition"] = str(out["market_definition"]).strip()
+    layers = out.get("value_chain_layers")
+    if isinstance(layers, list) and layers:
+        out["value_chain_layers"] = layers
+    if out.get("market_boundary") and isinstance(out.get("market_boundary"), dict):
+        out["market_boundary"] = out["market_boundary"]
+    if isinstance(out.get("market_map_prompts"), list):
+        out["market_map_prompts"] = out["market_map_prompts"]
+    if out.get("market_map_source"):
+        out["market_map_source"] = str(out["market_map_source"]).strip()
+    out["include_keywords"] = _clean_str_list(out.get("include_keywords"), max_items=14)
+    out["exclude_keywords"] = _clean_str_list(out.get("exclude_keywords"), max_items=14)
+
     seeds_raw = out.get("seed_companies") or out.get("known_companies") or []
     seeds = normalize_seed_companies(seeds_raw)
     out["seed_companies"] = [
@@ -158,4 +172,8 @@ def scope_summary(scope: dict[str, Any] | None) -> str:
     ctype = scope.get("company_type") or "?"
     n_seeds = len(scope.get("seed_companies") or [])
     n_fn = len(scope.get("ecosystem_functions") or [])
-    return f"{market} | {geo} | type={ctype} | seeds={n_seeds} | roles={n_fn}"
+    n_layers = len(scope.get("value_chain_layers") or [])
+    return (
+        f"{market} | {geo} | type={ctype} | seeds={n_seeds} | roles={n_fn}"
+        + (f" | layers={n_layers}" if n_layers else "")
+    )

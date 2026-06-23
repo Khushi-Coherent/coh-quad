@@ -141,10 +141,35 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
             "See LIVE_SETUP.md."
         )
 
+    from vendor_intel.funnel.market_understanding import (
+        format_market_intel_for_compiler,
+        merge_market_map_seeds,
+        merge_market_understanding,
+        understand_market,
+    )
+    from vendor_intel.funnel.query_intent import parse_query_parts
+
+    market_pre, geo_pre = parse_query_parts(query)
+    pre_scope = {
+        "market": market_pre or query.strip(),
+        "geographies": [geo_pre] if geo_pre else ["global"],
+    }
+    market_intel = understand_market(query, pre_scope, claude, settings)
+    pre_scope = merge_market_understanding(pre_scope, market_intel)
+
     system_full = _load_compiler_system()
     system_minimal = _load_minimal_compiler_system()
-    user = f"User query:\n{query}\n"
-    user_minimal = f"Query: {query}\nFill the JSON template for this market and geography."
+    intel_block = format_market_intel_for_compiler(market_intel)
+    user = (
+        f"User query:\n{query}\n\n"
+        f"Pre-analyzed market map (use for scope, ecosystem_functions, discovery_prompts, seeds):\n"
+        f"{intel_block}\n"
+    )
+    user_minimal = (
+        f"Query: {query}\n"
+        f"Market context:\n{intel_block[:2500]}\n"
+        f"Fill the JSON template for this market and geography."
+    )
 
     from vendor_intel.placeholders.llm import opencode_model_chain
     from vendor_intel.stages.compiler_coerce import (
@@ -209,6 +234,7 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
         raw_text=last_raw or None,
     )
     scope = dict(data.get("scope") or {})
+    scope = merge_market_understanding(scope, market_intel)
     status = str(data.get("status") or "llm_repaired")
     scope["scope_source"] = status if status.startswith("llm") else "llm_repaired"
     funnel_prompts = _normalize_prompts(data.get("funnel_prompts") or [])
@@ -217,6 +243,7 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
         discovery_only=True,
     )
     ensure_seed_companies(scope, query)
+    merge_market_map_seeds(scope, market_intel)
 
     if not funnel_prompts or not discovery_prompts:
         off_scope, off_funnel, off_disc = build_offline_compiler_plan(query, scope)
@@ -230,30 +257,29 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
             flush=True,
         )
 
-    n_seeds = len(scope.get("seed_companies") or [])
-    print(
-        f"  [llm] Compiler ready ({settings.llm_provider} / {claude._resolve_model()}) — "
-        f"{n_seeds} seeds, {len(funnel_prompts)} funnel + {len(discovery_prompts)} discovery "
-        f"[{scope.get('scope_source')}]",
-        flush=True,
-    )
-
+    from vendor_intel.funnel.discovery_prompts import build_discovery_prompts
+    from vendor_intel.funnel.market_understanding import build_prompts_from_market_map
     from vendor_intel.pipeline.geo_limits import is_global_geography, pipeline_limits
 
     geo = (scope.get("geographies") or ["global"])[0]
+    lim = pipeline_limits(settings, recall=False, country=str(geo))
+    max_disc = int(lim["discovery_prompts"])
     if is_global_geography(str(geo)):
-        lim = pipeline_limits(settings, recall=False, country=str(geo))
-        max_disc = int(lim["discovery_prompts"])
-        from vendor_intel.funnel.discovery_prompts import build_discovery_prompts
+        max_disc = max(max_disc, int(lim.get("volume_prompts", max_disc) // 2))
+
+    map_prompts = build_prompts_from_market_map(scope, query, geo=str(geo), max_prompts=20)
+    discovery_prompts = build_discovery_prompts(
+        scope,
+        query,
+        funnel_prompts,
+        max_prompts=max_disc,
+        llm_prompts=discovery_prompts,
+        market_map_prompts=map_prompts,
+    )
+
+    if is_global_geography(str(geo)):
         from vendor_intel.discovery.volume_prompts import build_volume_prompts
 
-        discovery_prompts = build_discovery_prompts(
-            scope,
-            query,
-            funnel_prompts,
-            max_prompts=max_disc,
-            llm_prompts=discovery_prompts,
-        )
         terms = scope.get("industry_terms") if isinstance(scope.get("industry_terms"), list) else []
         eco = scope.get("ecosystem_functions") if isinstance(scope.get("ecosystem_functions"), list) else []
         vol_extra = build_volume_prompts(
@@ -278,11 +304,15 @@ def compile_query(query: str, claude: ClaudeClient, settings: Settings) -> RunCo
         for i, row in enumerate(merged[:max_disc]):
             row["id"] = f"P{i + 1}"
         discovery_prompts = merged[:max_disc]
-        print(
-            f"  [llm] Global plan: {len(discovery_prompts)} discovery prompts "
-            f"(target {max_disc})",
-            flush=True,
-        )
+
+    n_map = len(map_prompts)
+    n_seeds = len(scope.get("seed_companies") or [])
+    print(
+        f"  [llm] Compiler ready ({settings.llm_provider} / {claude._resolve_model()}) — "
+        f"{n_seeds} seeds, {len(funnel_prompts)} funnel + {len(discovery_prompts)} discovery "
+        f"({n_map} from market map) [{scope.get('scope_source')}]",
+        flush=True,
+    )
 
     print(f"  [llm] Run scope: {scope_summary(scope)}", flush=True)
 

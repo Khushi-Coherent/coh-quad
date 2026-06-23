@@ -37,13 +37,15 @@ def _dedupe_prompts(items: list[dict[str, str]], funnel_texts: set[str]) -> list
         if not text or key in seen or key in funnel_texts:
             continue
         seen.add(key)
-        out.append(
-            {
-                "id": p.get("id", f"P{len(out) + 1}"),
-                "level": p.get("level", "discovery"),
-                "text": text,
-            }
-        )
+        row: dict[str, str] = {
+            "id": p.get("id", f"P{len(out) + 1}"),
+            "level": p.get("level", "discovery"),
+            "text": text,
+        }
+        for key in ("sub_sector", "layer_id", "segment"):
+            if p.get(key):
+                row[key] = str(p[key])
+        out.append(row)
     return out
 
 
@@ -54,6 +56,7 @@ def build_discovery_prompts(
     *,
     max_prompts: int = 12,
     llm_prompts: list[dict[str, str]] | None = None,
+    market_map_prompts: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
     scope = enrich_scope_from_query(scope, query)
     market = str(scope.get("market") or query)
@@ -79,6 +82,36 @@ def build_discovery_prompts(
             or p.get("level") == "discovery"
         ]
     deduped_llm = _dedupe_prompts(llm_only or [], funnel_texts)
+    deduped_map = _dedupe_prompts(market_map_prompts or [], funnel_texts)
+
+    # Market-map prompts (value-chain driven) take priority over generic LLM filler
+    if len(deduped_map) >= 6:
+        combined = _dedupe_prompts(
+            deduped_map + deduped_llm + [], funnel_texts
+        )
+        from_ecosystem_early: list[dict[str, str]] = []
+        if ecosystem and len(combined) < max_prompts:
+            from_ecosystem_early = build_prompts_from_ecosystem(
+                market,
+                geo,
+                ecosystem,
+                industry_terms=industry_terms,
+                max_prompts=max_prompts,
+            )
+        generic_early = build_generic_discovery_prompts(
+            market,
+            geo,
+            funnel_prompts,
+            max_prompts=max_prompts,
+            anchor_company=anchor,
+            industry_terms=industry_terms,
+        )
+        combined = _dedupe_prompts(
+            combined + from_ecosystem_early + generic_early, funnel_texts
+        )
+        for i, row in enumerate(combined[:max_prompts]):
+            row["id"] = f"P{i + 1}"
+        return combined[:max_prompts]
 
     # LLM produced enough diverse prompts — use them only (no generic dilution)
     if len(deduped_llm) >= 8 and _count_diverse_functions(deduped_llm) >= 5:

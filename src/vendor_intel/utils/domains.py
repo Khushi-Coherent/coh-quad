@@ -1,6 +1,18 @@
 from urllib.parse import urlparse
 
 
+def fix_mojibake(text: str) -> str:
+    """Repair UTF-8 text that was mis-decoded as Latin-1 (GalÃ¨nica -> Galènica,
+    EspaÃ±a -> España, AromÃ¡tica -> Aromática). No-op when no mojibake markers."""
+    if not text or not any(m in text for m in ("Ã", "Â", "â€")):
+        return text
+    try:
+        repaired = text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    return text if "�" in repaired else repaired
+
+
 def domain_from_url(url: str) -> str:
     try:
         host = urlparse(url).netloc.lower()
@@ -12,7 +24,7 @@ def domain_from_url(url: str) -> str:
 
 
 def normalize_name(name: str) -> str:
-    n = name.strip()
+    n = fix_mojibake(name).strip()
     for suffix in (" Inc.", " Inc", " Ltd.", " Ltd", " LLC", " GmbH", " Pvt Ltd", " Corporation", " Corp.", " Corp"):
         if n.endswith(suffix):
             n = n[: -len(suffix)].strip()

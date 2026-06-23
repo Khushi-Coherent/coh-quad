@@ -1,6 +1,7 @@
 """Web search router — primary: ddgs library; optional fallbacks in search_router only."""
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass
 
@@ -8,6 +9,7 @@ from vendor_intel.clients.duckduckgo import (
     ddgs_backend_param,
     duckduckgo_available,
     duckduckgo_search,
+    duckduckgo_search_many,
 )
 from vendor_intel.clients.host_reachability import (
     print_connectivity_report,
@@ -348,3 +350,90 @@ class FreeSearchRouter:
             min_keep=min_keep,
             require_geo_match=discovery_mode and bool(geo) and geo.lower() != "global",
         )[: self._num]
+
+    async def search_batch(
+        self,
+        queries: list[str],
+        *,
+        market: str = "",
+        geo: str = "",
+        search_topic: str = "",
+        discovery_mode: bool = False,
+    ) -> dict[str, list[SearchResult]]:
+        """Parallel discovery searches — same filters as search(), Phase 2 only."""
+        clean = [q.strip() for q in queries if (q or "").strip()]
+        if not clean:
+            return {}
+
+        mock = is_mock_run(self._settings)
+        skip_ddgs_this = skip_ddgs(discovery_mode=discovery_mode)
+        use_fallbacks = search_fallbacks_enabled() and not mock
+        backup_min = _backup_hit_threshold(
+            discovery_mode=discovery_mode,
+            validation_mode=False,
+            default_min=self._min,
+        )
+
+        if discovery_mode:
+            fetch_n = max(self._num * 2, 30)
+        else:
+            fetch_n = max(self._num * 2, 20)
+
+        out_map: dict[str, list[SearchResult]] = {q: [] for q in clean}
+
+        if not mock and not skip_ddgs_this and duckduckgo_available():
+            try:
+                worker_count = int(os.getenv("DDG_WORKER_COUNT", "0") or "0")
+            except ValueError:
+                worker_count = 0
+            if worker_count > 0 and len(clean) > 1:
+                raw_batches = await duckduckgo_search_many(
+                    clean, max_results=fetch_n, geo=geo
+                )
+                for q in clean:
+                    seen: set[str] = set()
+                    bucket: list[SearchResult] = []
+                    for row in raw_batches.get(q) or []:
+                        key = row.link.split("#")[0].rstrip("/").lower()
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
+                        bucket.append(
+                            SearchResult(
+                                title=row.title,
+                                link=row.link,
+                                snippet=row.snippet,
+                                backend=row.engine or "ddgs",
+                            )
+                        )
+                    out_map[q] = bucket
+
+        from vendor_intel.clients.search_relevance import filter_search_results
+
+        min_keep = 1 if discovery_mode else 5
+
+        async def _finalize_one(q: str) -> None:
+            out = out_map.get(q) or []
+            if len(out) < backup_min and use_fallbacks:
+                out = await self.search(
+                    q,
+                    market=market,
+                    geo=geo,
+                    search_topic=search_topic,
+                    discovery_mode=discovery_mode,
+                )
+            else:
+                keep = max(1, min_keep) if len(out) < min_keep else min_keep
+                out = filter_search_results(
+                    q,
+                    market or q,
+                    geo,
+                    out,
+                    search_topic=search_topic,
+                    min_keep=keep,
+                    require_geo_match=discovery_mode and bool(geo) and geo.lower() != "global",
+                )[: self._num]
+            out_map[q] = out
+
+        await asyncio.gather(*[_finalize_one(q) for q in clean])
+        return out_map

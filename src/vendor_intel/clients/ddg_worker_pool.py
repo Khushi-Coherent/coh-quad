@@ -48,6 +48,26 @@ def _is_empty_ddgs_message(msg: str) -> bool:
     return "no results found" in low or "no results" in low and "found" in low
 
 
+def _is_transient_engine_error(msg: str) -> bool:
+    """Try next engine in DDG_POOL_BACKENDS instead of aborting the whole worker."""
+    low = msg.lower()
+    return any(
+        x in low
+        for x in (
+            "connecttimeout",
+            "timeout",
+            "connection attempt failed",
+            "winerror 10060",
+            "captcha",
+            "ratelimit",
+            "too many requests",
+            "403",
+            "429",
+            "no results found",
+        )
+    )
+
+
 def _worker_search(
     query: str,
     worker_id: int,
@@ -67,32 +87,72 @@ def _worker_search(
     error: str | None = None
     backend_param = _resolve_backend_param(backend)
     engines = [e.strip() for e in backend_param.split(",") if e.strip()]
+    # Google often rate-limits; duckduckgo can hang (WinError 10060). Always try bing next.
+    lowered = {e.lower() for e in engines}
+    if "google" in lowered and "bing" not in lowered:
+        without_ddg = [e for e in engines if e.lower() != "duckduckgo"]
+        engines = without_ddg + (["duckduckgo"] if "duckduckgo" in lowered else [])
+        google_idx = next(i for i, e in enumerate(engines) if e.lower() == "google")
+        engines = engines[: google_idx + 1] + ["bing"] + [
+            e for e in engines[google_idx + 1 :] if e.lower() != "bing"
+        ]
+    elif "bing" not in lowered:
+        # No google — still prefer bing over duckduckgo for reliability
+        engines = ["bing"] + [e for e in engines if e.lower() != "bing"]
     engine_used = backend_param
 
+    ddgs = None
     try:
         import warnings
         from ddgs import DDGS
 
-        kwargs: dict[str, Any] = {"timeout": max(10, timeout), "verify": True, "proxy": None}
+        pool_timeout = min(max(10, timeout), 18)
+        kwargs: dict[str, Any] = {"timeout": pool_timeout, "verify": True, "proxy": None}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            with DDGS(**kwargs) as ddgs:
-                for eng in engines:
-                    engine_used = eng
-                    try:
-                        raw = ddgs.text(
-                            query,
-                            region=region,
-                            max_results=max_results,
-                            backend=eng,
-                            safesearch="moderate",
-                        )
-                    except Exception as exc:
-                        msg = str(exc)[:300]
-                        if _is_empty_ddgs_message(msg):
-                            continue
-                        error = msg
-                        break
+            ddgs = DDGS(**kwargs)
+            for eng in engines:
+                engine_used = eng
+                try:
+                    raw = ddgs.text(
+                        query,
+                        region=region,
+                        max_results=max_results,
+                        backend=eng,
+                        safesearch="moderate",
+                    )
+                except Exception as exc:
+                    msg = str(exc)[:300]
+                    if _is_empty_ddgs_message(msg) or _is_transient_engine_error(msg):
+                        continue
+                    error = msg
+                    break
+                for r in raw or []:
+                    if not isinstance(r, dict):
+                        continue
+                    href = r.get("href") or r.get("link") or ""
+                    if not href:
+                        continue
+                    results.append(
+                        {
+                            "title": r.get("title", ""),
+                            "href": href,
+                            "body": r.get("body") or r.get("snippet") or "",
+                        }
+                    )
+                if results:
+                    break
+            # Google often rate-limits; ddgs bing backend is faster than Bing HTML scrape
+            if not results and "bing" not in {e.lower() for e in engines}:
+                engine_used = "bing"
+                try:
+                    raw = ddgs.text(
+                        query,
+                        region=region,
+                        max_results=max_results,
+                        backend="bing",
+                        safesearch="moderate",
+                    )
                     for r in raw or []:
                         if not isinstance(r, dict):
                             continue
@@ -106,12 +166,22 @@ def _worker_search(
                                 "body": r.get("body") or r.get("snippet") or "",
                             }
                         )
-                    if results:
-                        break
+                except Exception as exc:
+                    msg = str(exc)[:300]
+                    if not _is_empty_ddgs_message(msg) and not _is_transient_engine_error(msg):
+                        error = msg
     except Exception as exc:
         msg = str(exc)[:300]
         if not _is_empty_ddgs_message(msg):
             error = msg
+    finally:
+        if ddgs is not None:
+            close = getattr(ddgs, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     return {
         "worker_id": worker_id,
@@ -135,15 +205,56 @@ class DDGWorkerPool:
     backend: str = "duckduckgo,bing,brave,mojeek,google,yahoo"
     timeout: int = 20
     _executor: ProcessPoolExecutor | None = field(default=None, init=False, repr=False)
+    _dead_engines: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._executor = ProcessPoolExecutor(max_workers=self.n_workers)
+
+    def _future_timeout_sec(self) -> float:
+        """Allow time for delay + each engine attempt (pool kills workers too early at 22s)."""
+        engines = max(1, len([e for e in self._active_backend_param().split(",") if e.strip()]))
+        per_engine = min(max(10, self.timeout), 18)
+        # delay + google + bing inject + duckduckgo, with headroom
+        budget = self.max_delay + per_engine * engines + 8.0
+        if "google" in self._active_backend_param().lower():
+            budget += per_engine  # injected bing retry after google
+        return float(min(budget, 50))
+
+    def _active_backend_param(self) -> str:
+        engines = [e.strip() for e in self.backend.split(",") if e.strip()]
+        live = [e for e in engines if e.lower() not in self._dead_engines]
+        if not live:
+            live = ["bing"] if "bing" in engines else engines[:1]
+        return ",".join(live)
+
+    def _note_outcome(self, data: dict[str, Any], *, timed_out: bool = False) -> None:
+        eng = str(data.get("backend_used") or "").strip().lower()
+        err = str(data.get("error") or "")
+        hits = data.get("results") or []
+        if hits:
+            return
+        if timed_out:
+            if eng:
+                self._dead_engines.add(eng)
+            return
+        if eng and (_is_transient_engine_error(err) or _is_empty_ddgs_message(err)):
+            self._dead_engines.add(eng)
+            if len(self._dead_engines) == 1:
+                print(
+                    f"  [DDGPool] Skipping slow engine '{eng}' for rest of run "
+                    f"(using {self._active_backend_param()})",
+                    flush=True,
+                )
+
+    def reset_dead_engines(self) -> None:
+        self._dead_engines.clear()
 
     def search(self, query: str, max_results: int = 15) -> list[dict]:
         if self._executor is None:
             return []
 
         worker_id = random.randint(0, max(0, self.n_workers - 1))
+        backend = self._active_backend_param()
         try:
             future = self._executor.submit(
                 _worker_search,
@@ -153,10 +264,11 @@ class DDGWorkerPool:
                 self.min_delay,
                 self.max_delay,
                 self.region,
-                self.backend,
+                backend,
                 self.timeout,
             )
-            result = future.result(timeout=self.timeout + 15)
+            result = future.result(timeout=self._future_timeout_sec())
+            self._note_outcome(result)
             wid = result.get("worker_id", worker_id)
             hits = result.get("results", [])
             if result.get("error"):
@@ -173,14 +285,15 @@ class DDGWorkerPool:
                 )
                 return []
             print(
-                f"  [DDGPool worker-{wid}] '{query[:50]}' → {len(hits)} hits "
+                f"  [DDGPool worker-{wid}] '{query[:50]}' -> {len(hits)} hits "
                 f"({result.get('backend_used', '')})",
                 flush=True,
             )
             return hits
         except FuturesTimeoutError:
+            self._note_outcome({"backend_used": backend.split(",")[0], "error": "timeout"}, timed_out=True)
             print(
-                f"  [DDGPool worker-{worker_id}] '{query[:50]}' → timeout",
+                f"  [DDGPool worker-{worker_id}] '{query[:50]}' -> timeout",
                 flush=True,
             )
             logger.warning("[DDGPool worker-%s] timeout on '%s'", worker_id, query[:50])
@@ -193,9 +306,10 @@ class DDGWorkerPool:
         if not queries or self._executor is None:
             return {}
 
+        backend = self._active_backend_param()
         futures: dict[Any, str] = {}
         for i, query in enumerate(queries):
-            worker_id = i % self.n_workers
+            worker_id = i % max(1, self.n_workers)
             fut = self._executor.submit(
                 _worker_search,
                 query,
@@ -204,34 +318,62 @@ class DDGWorkerPool:
                 self.min_delay,
                 self.max_delay,
                 self.region,
-                self.backend,
+                backend,
                 self.timeout,
             )
             futures[fut] = query
 
         results: dict[str, list[dict]] = {}
-        for fut in as_completed(futures, timeout=self.timeout + 30):
-            query = futures[fut]
-            try:
-                data = fut.result()
-                wid = data.get("worker_id", "?")
-                if data.get("error"):
-                    print(
-                        f"  [DDGPool worker-{wid}] '{query[:50]}' failed: "
-                        f"{str(data['error'])[:80]}",
-                        flush=True,
+        batch_timeout = self._future_timeout_sec() + max(4.0, self.n_workers * 2.5)
+        try:
+            for fut in as_completed(futures, timeout=batch_timeout):
+                query = futures[fut]
+                try:
+                    data = fut.result()
+                    self._note_outcome(data)
+                    wid = data.get("worker_id", "?")
+                    if data.get("error"):
+                        print(
+                            f"  [DDGPool worker-{wid}] '{query[:50]}' failed: "
+                            f"{str(data['error'])[:80]}",
+                            flush=True,
+                        )
+                        results[query] = []
+                    else:
+                        results[query] = data.get("results", [])
+                        print(
+                            f"  [DDGPool worker-{wid}] '{query[:50]}' -> "
+                            f"{len(results[query])} hits ({data.get('backend_used', '')})",
+                            flush=True,
+                        )
+                except FuturesTimeoutError:
+                    self._note_outcome(
+                        {"backend_used": backend.split(",")[0], "error": "timeout"},
+                        timed_out=True,
                     )
+                    logger.warning("[DDGPool] future timeout for '%s'", query[:50])
                     results[query] = []
-                else:
-                    results[query] = data.get("results", [])
-                    print(
-                        f"  [DDGPool worker-{wid}] '{query[:50]}' → "
-                        f"{len(results[query])} hits ({data.get('backend_used', '')})",
-                        flush=True,
-                    )
-            except Exception as exc:
-                logger.warning("[DDGPool] future error for '%s': %s", query[:50], exc)
-                results[query] = []
+                except Exception as exc:
+                    logger.warning("[DDGPool] future error for '%s': %s", query[:50], exc)
+                    results[query] = []
+        except (FuturesTimeoutError, TimeoutError):
+            # Batch deadline hit with futures still pending — don't crash the run.
+            # Treat the unfinished queries as empty and cancel them.
+            pending = [f for f in futures if not f.done()]
+            for f in pending:
+                f.cancel()
+                results.setdefault(futures[f], [])
+            self._note_outcome(
+                {"backend_used": backend.split(",")[0], "error": "batch_timeout"},
+                timed_out=True,
+            )
+            print(
+                f"  [DDGPool] batch timeout: {len(pending)}/{len(futures)} searches "
+                f"unfinished — continuing with partial results",
+                flush=True,
+            )
+        for query in queries:
+            results.setdefault(query, [])
         return results
 
     def shutdown(self, *, wait: bool = True) -> None:
@@ -284,3 +426,10 @@ def shutdown_ddg_pool(*, wait: bool = True) -> None:
     except Exception as exc:
         logger.debug("DDG pool shutdown: %s", exc)
     _pool = None
+
+
+def reset_ddg_pool_circuit_breaker() -> None:
+    """Clear per-run dead-engine skips (call at pipeline start)."""
+    global _pool
+    if _pool is not None:
+        _pool.reset_dead_engines()

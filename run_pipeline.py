@@ -105,7 +105,7 @@ def main() -> None:
         classify_lim = int(lim["discover"])
     if is_global_geography(query_context.get("country")):
         print(
-            f"\n  [run] GLOBAL mode — discover≤{lim['discover']}, enrich≤{lim['enrich']}, "
+            f"\n  [run] GLOBAL mode - discover<={lim['discover']}, enrich<={lim['enrich']}, "
             f"export {lim['export_min']}–{lim['export_max']} rows (no --recall)\n",
             flush=True,
         )

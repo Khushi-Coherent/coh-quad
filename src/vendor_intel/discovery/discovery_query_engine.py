@@ -32,10 +32,60 @@ _SUB_SECTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
     "biotech": ("biotech", "biosimilar", "r&d"),
     "cyber_vendors": ("security vendor", "endpoint", "siem", "mssp"),
     "integrators": ("system integrator", "managed security"),
+    "contractors": ("contractor", "installer", "fit-out", "erection"),
+    "competitors": ("competitor", "alternatives", "competitive landscape"),
     "general": (),
 }
 
-_HIGH_YIELD_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
+_FACADE_HIGH_YIELD_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
+    "manufacturers": (
+        ("curtain wall", "manufacturer", "official", "site"),
+        ("rainscreen", "cladding", "manufacturer", "corporate"),
+        ("aluminium composite panel", "producer", "official"),
+    ),
+    "distributors": (
+        ("authorized", "cladding", "distributor", "firm"),
+        ("architectural", "cladding", "supplier", "official", "website"),
+    ),
+    "integrators": (
+        ("facade", "system", "integrator", "official", "site"),
+        ("building envelope", "contractor", "corporate", "website"),
+    ),
+    "general": (
+        ("aluminium", "facade", "manufacturer", "official"),
+        ("cladding", "fabricator", "corporate", "site"),
+    ),
+}
+
+_CHEM_HIGH_YIELD_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
+    "manufacturers": (
+        ("bio based ethylene", "producer", "official", "site"),
+        ("renewable ethylene", "manufacturing", "plant"),
+        ("green ethylene", "corporate", "website"),
+    ),
+    "cdmo": (
+        ("contract manufacturing", "ethylene", "GMP"),
+        ("chemical", "CDMO", "official", "site"),
+    ),
+    "exporters": (
+        ("ethylene", "exporter", "certified", "company"),
+        ("petrochemical", "export", "corporate", "site"),
+    ),
+    "distributors": (
+        ("authorized", "chemical", "distributor", "firm"),
+        ("ethylene", "supplier", "official", "website"),
+    ),
+    "integrators": (
+        ("bio based", "chemical", "technology", "provider"),
+        ("polymer", "producer", "official", "site"),
+    ),
+    "general": (
+        ("ethylene", "plant", "facility", "operator"),
+        ("bioethylene", "producer", "corporate"),
+    ),
+}
+
+_PHARMA_HIGH_YIELD_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
     "api_manufacturers": (
         ("bulk drug manufacturers", "GMP official site"),
         ("active pharmaceutical ingredients", "manufacturer"),
@@ -62,6 +112,29 @@ _HIGH_YIELD_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
     "biotech": (
         ("biosimilar manufacturer", "official site"),
         ("biotech pharma pipeline", "company"),
+    ),
+}
+
+_GENERIC_TOPIC_EXPANSIONS: dict[str, list[tuple[str, ...]]] = {
+    "manufacturers": (
+        ("manufacturer", "official", "site"),
+        ("manufacturing", "company", "corporate", "website"),
+    ),
+    "distributors": (
+        ("authorized", "distributor", "official", "firm"),
+        ("supplier", "corporate", "website"),
+    ),
+    "exporters": (
+        ("exporter", "corporate", "site"),
+        ("export", "company", "official"),
+    ),
+    "integrators": (
+        ("systems", "integrator", "official", "site"),
+        ("solution", "provider", "corporate", "website"),
+    ),
+    "general": (
+        ("manufacturer", "official", "website"),
+        ("corporate", "headquarters", "site"),
     ),
 }
 
@@ -104,7 +177,7 @@ def sub_sector_query_pool(
     topic = refine_search_topic(market, geo)
     templates: dict[str, list[str]] = {
         "manufacturers": [
-            _q(topic, "manufacturer", g, "formulation", "official", "site"),
+            _q(topic, "manufacturer", g, "official", "site"),
             _q(topic, "manufacturing", g, "corporate", "website"),
         ],
         "api_manufacturers": [
@@ -262,10 +335,52 @@ class QueryYieldTracker:
         *,
         seen: set[str],
         max_new: int = 4,
+        market: str = "",
     ) -> list[dict[str, str]]:
         """Dynamic expansion when a sector query had high yield."""
         g = geo_search_label(geo)
-        templates = _HIGH_YIELD_EXPANSIONS.get(sector, ())
+        topic = refine_search_topic(market, geo) if market else ""
+        blob = f"{topic} {sector}".lower()
+        chemical = bool(
+            re.search(
+                r"\b(?:ethylene|petro|polymer|plastic|bio[\s-]?based|renewable\s+chem)\b",
+                blob,
+            )
+        )
+        facade = bool(
+            re.search(
+                r"\b(?:cladding|facade|façade|curtain\s*wall|rainscreen|"
+                r"composite\s+panel|building\s+envelope)\b",
+                blob,
+            )
+        )
+        pharma = bool(
+            re.search(
+                r"\b(?:pharma|pharmaceutical|medicine|drug|api|cdmo|gmp)\b",
+                blob,
+            )
+        )
+        if chemical:
+            templates = (
+                _CHEM_HIGH_YIELD_EXPANSIONS.get(sector)
+                or _CHEM_HIGH_YIELD_EXPANSIONS.get("general", ())
+            )
+        elif facade:
+            templates = (
+                _FACADE_HIGH_YIELD_EXPANSIONS.get(sector)
+                or _FACADE_HIGH_YIELD_EXPANSIONS.get("general", ())
+            )
+        elif pharma:
+            templates = (
+                _PHARMA_HIGH_YIELD_EXPANSIONS.get(sector)
+                or _PHARMA_HIGH_YIELD_EXPANSIONS.get("general", ())
+            )
+        else:
+            topic_parts = tuple(w for w in topic.split() if len(w) >= 3)[:3]
+            generic = _GENERIC_TOPIC_EXPANSIONS.get(sector) or _GENERIC_TOPIC_EXPANSIONS["general"]
+            templates = tuple(
+                (*topic_parts, *parts) if topic_parts else parts for parts in generic
+            )
         out: list[dict[str, str]] = []
         for i, parts in enumerate(templates):
             if len(out) >= max_new:
@@ -276,7 +391,7 @@ class QueryYieldTracker:
             key = query_cache_key(text)
             if key in seen:
                 continue
-            seen.add(key)
+            # Do not seen.add(key) here — _run_prompt registers after a real search
             out.append(
                 {
                     "id": f"HX{i}_{sector[:4]}",

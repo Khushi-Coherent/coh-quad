@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from vendor_intel.pipeline.participant_domains import is_market_research_domain
 from vendor_intel.validation.site_kind import classify_domain, is_non_product_site
 
 # Hard domain blocks (platforms, gov, research portals)
@@ -35,6 +36,23 @@ _HARD_DOMAIN_EXACT = frozenset(
         "pinterest.com",
         "medium.com",
         "reddit.com",
+        "github.com",
+        "figma.com",
+        "arduino-ide.org",
+        "nature.com",
+        "sourceforge.net",
+        # User-requested blacklist (marketplaces, classifieds, data/news/portal sites)
+        "tiktok.com",
+        "globalsources.com",
+        "craft.co",
+        "signalhire.com",
+        "slideserve.com",
+        "brighthubengineering.com",
+        "downtoearth.org.in",
+        "carbike360.com",
+        "environmental-expert.com",
+        "marinelink.com",
+        "profitableventure.com",
     }
 )
 
@@ -42,6 +60,7 @@ _HARD_DOMAIN_PARTS = re.compile(
     r"(?:^|\.)("
     r"researchgate|pubmed|ncbi\.nlm|nasdaq|polymerupdate|exporthub|"
     r"indiamart|tradeindia|justdial|crunchbase|zauba|volza|seair|"
+    r"alibaba|made-in-china|exportersindia|europages|dial4trade|everychina|ecer|globalsources|"
     r"marketresearch|coherentmarket|emergenresearch|expertmarket|"
     r"theinsightpartners|sphericalinsights|"
     r"chemdive|chemengonline|packaginginsights|farmprogress|"
@@ -82,6 +101,9 @@ def reject_domain_only(domain: str, *, text: str = "", name: str = "") -> str | 
 
     if domain in _HARD_DOMAIN_EXACT:
         return "blocked_platform"
+
+    if is_market_research_domain(domain):
+        return "market_research_site"
 
     if _HARD_DOMAIN_PARTS.search(domain):
         return "blocked_platform_pattern"

@@ -77,10 +77,17 @@ class Settings(BaseSettings):
     use_mock_data: bool = Field(default=True, validation_alias="USE_MOCK_DATA")
     mock_mode: bool = Field(default=False, validation_alias="MOCK_MODE")
 
-    # Models (from yaml overrides)
-    compiler_model: str = "claude-sonnet-4-20250514"
-    batch_model: str = "claude-3-5-haiku-latest"
-    classifier_model: str = "claude-sonnet-4-20250514"
+    # Models (.env overrides yaml when COMPILER_MODEL / CLASSIFIER_MODEL set)
+    compiler_model: str = Field(
+        default="claude-haiku-4-5-20251001", validation_alias="COMPILER_MODEL"
+    )
+    batch_model: str = "claude-haiku-4-5-20251001"
+    classifier_model: str = Field(
+        default="claude-haiku-4-5-20251001", validation_alias="CLASSIFIER_MODEL"
+    )
+    market_map_model: str = Field(
+        default="claude-sonnet-4-6", validation_alias="MARKET_MAP_MODEL"
+    )
     gemini_model: str = "gemini-2.0-flash"
     groq_model: str = "llama-3.3-70b-versatile"
 
@@ -93,16 +100,19 @@ class Settings(BaseSettings):
     corporate_events_lookback_days: int = 7
     results_per_query: int = Field(default=25, validation_alias="RESULTS_PER_QUERY")
     target_unique_companies: int = Field(
-        default=120, validation_alias="TARGET_UNIQUE_COMPANIES"
+        default=280, validation_alias="TARGET_UNIQUE_COMPANIES"
     )
-    volume_prompt_count: int = Field(default=25, validation_alias="VOLUME_PROMPT_COUNT")
+    volume_prompt_count: int = Field(default=36, validation_alias="VOLUME_PROMPT_COUNT")
     widen_loop_max: int = Field(default=3, validation_alias="WIDEN_LOOP_MAX")
-    widen_if_unique_lt: int = Field(default=60, validation_alias="WIDEN_IF_UNIQUE_LT")
+    widen_if_unique_lt: int = Field(default=250, validation_alias="WIDEN_IF_UNIQUE_LT")
     verify_top_candidates: int = Field(default=100, validation_alias="VERIFY_TOP_CANDIDATES")
-    yield_stop_threshold: float = Field(default=0.08, validation_alias="YIELD_STOP_THRESHOLD")
-    low_yield_consecutive: int = Field(default=8, validation_alias="LOW_YIELD_CONSECUTIVE")
+    yield_stop_threshold: float = Field(default=0.05, validation_alias="YIELD_STOP_THRESHOLD")
+    low_yield_consecutive: int = Field(default=10, validation_alias="LOW_YIELD_CONSECUTIVE")
     discovery_yield_min_unique: int = Field(
-        default=120, validation_alias="DISCOVERY_YIELD_MIN_UNIQUE"
+        default=200, validation_alias="DISCOVERY_YIELD_MIN_UNIQUE"
+    )
+    discovery_force_widen_below: int = Field(
+        default=100, validation_alias="DISCOVERY_FORCE_WIDEN_BELOW"
     )
     max_validation_entities: int = Field(default=60, validation_alias="MAX_VALIDATION_ENTITIES")
     phase3_fast_validation: bool = Field(default=True, validation_alias="PHASE3_FAST_VALIDATION")
@@ -151,30 +161,43 @@ class Settings(BaseSettings):
         default="quality", validation_alias="PIPELINE_PROFILE"
     )
     pipeline_use_ssc: bool = Field(default=True, validation_alias="PIPELINE_USE_SSC")
-    pipeline_discover_max: int = Field(default=70, validation_alias="PIPELINE_DISCOVER_MAX")
-    pipeline_enrich_max: int = Field(default=50, validation_alias="PIPELINE_ENRICH_MAX")
-    pipeline_export_min_rows: int = Field(default=35, validation_alias="PIPELINE_EXPORT_MIN_ROWS")
-    pipeline_export_max_rows: int = Field(default=70, validation_alias="PIPELINE_EXPORT_MAX_ROWS")
+    pipeline_enumerate_players: bool = Field(
+        default=True, validation_alias="PIPELINE_ENUMERATE_PLAYERS"
+    )
+    pipeline_strict_geo: bool = Field(
+        default=True, validation_alias="PIPELINE_STRICT_GEO"
+    )
+    pipeline_shuffle_export: bool = Field(
+        default=False, validation_alias="PIPELINE_SHUFFLE_EXPORT"
+    )
+    pipeline_enrich_concurrent: int = Field(default=12, validation_alias="PIPELINE_ENRICH_CONCURRENT")
+    pipeline_classify_concurrent: int = Field(
+        default=12, validation_alias="PIPELINE_CLASSIFY_CONCURRENT"
+    )
+    pipeline_discover_max: int = Field(default=250, validation_alias="PIPELINE_DISCOVER_MAX")
+    pipeline_enrich_max: int = Field(default=250, validation_alias="PIPELINE_ENRICH_MAX")
+    pipeline_export_min_rows: int = Field(default=0, validation_alias="PIPELINE_EXPORT_MIN_ROWS")
+    pipeline_export_max_rows: int = Field(default=200, validation_alias="PIPELINE_EXPORT_MAX_ROWS")
     pipeline_global_discover_max: int = Field(
-        default=120, validation_alias="PIPELINE_GLOBAL_DISCOVER_MAX"
+        default=280, validation_alias="PIPELINE_GLOBAL_DISCOVER_MAX"
     )
     pipeline_global_enrich_max: int = Field(
-        default=90, validation_alias="PIPELINE_GLOBAL_ENRICH_MAX"
+        default=280, validation_alias="PIPELINE_GLOBAL_ENRICH_MAX"
     )
     pipeline_global_export_min_rows: int = Field(
-        default=55, validation_alias="PIPELINE_GLOBAL_EXPORT_MIN_ROWS"
+        default=0, validation_alias="PIPELINE_GLOBAL_EXPORT_MIN_ROWS"
     )
     pipeline_global_export_max_rows: int = Field(
-        default=100, validation_alias="PIPELINE_GLOBAL_EXPORT_MAX_ROWS"
+        default=240, validation_alias="PIPELINE_GLOBAL_EXPORT_MAX_ROWS"
     )
     pipeline_global_min_export_confidence: float = Field(
-        default=0.48, validation_alias="PIPELINE_GLOBAL_MIN_EXPORT_CONFIDENCE"
+        default=0.50, validation_alias="PIPELINE_GLOBAL_MIN_EXPORT_CONFIDENCE"
     )
     pipeline_global_min_quality: float = Field(
         default=0.48, validation_alias="PIPELINE_GLOBAL_MIN_QUALITY"
     )
     pipeline_global_volume_prompt_count: int = Field(
-        default=36, validation_alias="PIPELINE_GLOBAL_VOLUME_PROMPT_COUNT"
+        default=26, validation_alias="PIPELINE_GLOBAL_VOLUME_PROMPT_COUNT"
     )
     # CHANGED: ddg worker pool
     ddg_worker_count: int = Field(default=0, validation_alias="DDG_WORKER_COUNT")
@@ -231,11 +254,19 @@ class Settings(BaseSettings):
                 "corporate_events_lookback_days", 7
             )
         if llm:
-            overrides["compiler_model"] = llm.get("compiler_model", overrides.get("compiler_model"))
+            if os.getenv("COMPILER_MODEL") is None:
+                overrides["compiler_model"] = llm.get(
+                    "compiler_model", overrides.get("compiler_model")
+                )
+            if os.getenv("CLASSIFIER_MODEL") is None:
+                overrides["classifier_model"] = llm.get(
+                    "classifier_model", overrides.get("classifier_model")
+                )
+            if os.getenv("MARKET_MAP_MODEL") is None:
+                overrides["market_map_model"] = llm.get(
+                    "market_map_model", overrides.get("market_map_model")
+                )
             overrides["batch_model"] = llm.get("batch_model", overrides.get("batch_model"))
-            overrides["classifier_model"] = llm.get(
-                "classifier_model", overrides.get("classifier_model")
-            )
             overrides["gemini_model"] = llm.get("gemini_model", "gemini-2.0-flash")
             overrides["groq_model"] = llm.get("groq_model", "llama-3.3-70b-versatile")
         if search:

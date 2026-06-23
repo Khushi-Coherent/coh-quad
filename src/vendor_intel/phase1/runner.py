@@ -31,7 +31,7 @@ def load_export_column_spec() -> dict[str, list[str]]:
 async def run_phase1(query: str, settings: Settings | None = None) -> dict[str, Any]:
     """
     Phase 1 exit criteria:
-    - Query compiled (1 LLM call in live, mock template in demo)
+    - Market understanding + query compiled (2 LLM calls in live, mock template in demo)
     - Funnel L0–L2 themes (3 levels for tagging breadth)
     - Up to 12 search queries (3 funnel + up to 9 discovery, incl. competitors)
     - Free search router exercised on each discovery prompt
@@ -288,6 +288,13 @@ def print_phase1_summary(manifest: dict[str, Any]) -> None:
         f"| Search topic: {scope.get('search_topic', '?')} "
         f"| Geo: {(scope.get('geographies') or ['?'])[0]}"
     )
+    if scope.get("market_definition"):
+        print(f"  Definition: {str(scope['market_definition'])[:160]}")
+    from vendor_intel.funnel.market_understanding import market_map_summary
+
+    chain = market_map_summary(scope)
+    if chain:
+        print(f"  Value chain: {chain[:200]}")
     print(f"  Results per prompt (target): {manifest.get('results_per_query', 15)}")
     print("  API status:")
     for name, info in (manifest.get("api_status") or {}).items():

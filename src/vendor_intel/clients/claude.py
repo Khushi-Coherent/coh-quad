@@ -22,14 +22,17 @@ class ClaudeClient:
 
     def _resolve_model(self, model: str | None = None) -> str:
         """Route to provider-specific model (OpenCode/Gemini/Groq — not Anthropic compiler_model)."""
+        if self._settings.llm_provider == "opencode":
+            req = (model or "").strip()
+            if req and "claude" not in req.lower():
+                return req
+            return self._settings.opencode_model
         if model:
             return model
         if self._settings.llm_provider == "gemini":
             return self._settings.gemini_model
         if self._settings.llm_provider == "groq":
             return self._settings.groq_model
-        if self._settings.llm_provider == "opencode":
-            return self._settings.opencode_model
         return self._model
 
     def complete(self, system: str, user: str, model: str | None = None, max_tokens: int = 8192) -> str:

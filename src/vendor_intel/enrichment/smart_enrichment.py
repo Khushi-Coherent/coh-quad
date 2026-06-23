@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -51,6 +52,49 @@ def _crawl_has_content(result: dict[str, Any] | None) -> bool:
         return len(str(data)) > 80
     pages = result.get("pages") or []
     return bool(pages)
+
+
+def _summary_len(result: dict[str, Any] | None) -> int:
+    if not result:
+        return 0
+    pages = result.get("pages") or []
+    if pages and isinstance(pages[0], dict):
+        return len(str(pages[0].get("text") or ""))
+    data = result.get("data") or {}
+    if isinstance(data, dict):
+        intel = data.get("intel") or {}
+        if isinstance(intel, dict) and intel.get("summary"):
+            return len(str(intel["summary"]))
+        return len(json.dumps(data))
+    return 0
+
+
+async def supplement_crawl(
+    domain: str,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extra web scrape for weak classify rows — ddgs extract then smart_crawl retry."""
+    dom = (domain or "").strip().lower().removeprefix("www.")
+    if not dom:
+        return existing or {"error": "no_domain", "data": {}}
+    if existing and _crawl_has_content(existing) and _summary_len(existing) >= 400:
+        return existing
+
+    print(f"  [enrich] supplement crawl: {dom}", flush=True)
+    fb = await _ddgs_fallback(dom)
+    if fb and _summary_len(fb) >= 120:
+        return fb
+
+    try:
+        smart_crawl = _load_smart_crawl()
+        result = await smart_crawl(dom, mode="company")
+        if _crawl_has_content(result) and _summary_len(result) >= 120:
+            print(f"  [enrich] supplement ok (smart_crawl): {dom}", flush=True)
+            return result
+    except Exception as exc:
+        print(f"  [enrich] supplement smart_crawl failed: {dom} — {exc}", flush=True)
+
+    return fb or existing or {"error": "thin_content", "data": {}, "domain": dom}
 
 
 async def _ddgs_fallback(domain: str) -> dict[str, Any] | None:

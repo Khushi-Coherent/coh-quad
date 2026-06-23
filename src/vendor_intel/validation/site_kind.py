@@ -23,6 +23,10 @@ _DOMAIN_CLASS_RULES: list[tuple[str, list[str]]] = [
         "post", "daily", "khabar", "affairs", "media", "journal",
         "press", "report", "reporter", "dispatch", "chronicle",
         "insider", "digest", "gazette", "wire",
+        "marketresearch", "marketinsights", "futuremarket", "grandview",
+        "factmr", "zionmarket", "straitsresearch", "credenceresearch",
+        "cognitivemarket", "mnemonicsresearch", "markwideresearch",
+        "valuespectrum", "mordorintelligence", "foodtechbiz",
     ]),
     ("education", [
         "learn", "academy", "course", "training", "edu", "institute",

@@ -25,6 +25,122 @@ def _is_cyber_market(market: str, terms: list[str]) -> bool:
     return bool(re.search(r"\b(?:cyber|security|infosec|mssp|siem)\b", blob))
 
 
+def _is_facade_market(market: str, terms: list[str]) -> bool:
+    blob = f"{market} {' '.join(terms)}".lower()
+    return bool(
+        re.search(
+            r"\b(?:cladding|facade|façade|curtain\s*wall|rainscreen|"
+            r"composite\s+panel|building\s+envelope|architectural\s+metal)\b",
+            blob,
+        )
+    )
+
+
+def _facade_diversity_prompts(topic: str, g: str, alt: str) -> list[tuple[str, str, str]]:
+    t = topic or alt or "aluminium cladding"
+    return [
+        ("D1", _q("ACP", "manufacturers", g), "manufacturers"),
+        ("D2", _q("aluminium rainscreen", "facade", "systems", "companies", g), "manufacturers"),
+        ("D3", _q("architectural aluminium panel", "manufacturers", g), "manufacturers"),
+        ("D4", _q("ventilated facade", "system", "suppliers", g), "distributors"),
+        ("D5", _q("aluminium composite panel", "manufacturer", g, "official"), "manufacturers"),
+        ("D6", _q("curtain wall", "manufacturer", g, "corporate", "site"), "manufacturers"),
+        ("D7", _q("aluminium facade", "systems", "companies", g), "integrators"),
+        ("D8", _q("building envelope", "fabricator", g, "corporate"), "integrators"),
+        ("D9", _q("authorized", t, "distributor", g, "firm"), "distributors"),
+        ("D10", _q(t, "fabricator", g, "official", "website"), "manufacturers"),
+        ("D11", _q("facade", "contractors", g, "aluminium"), "contractors"),
+        ("D12", _q(t, "installer", g, "official", "website"), "contractors"),
+    ]
+
+
+def _is_timing_market(market: str, terms: list[str]) -> bool:
+    blob = f"{market} {' '.join(terms)}".lower()
+    return bool(
+        re.search(
+            r"\b(?:atomic\s*clock|rubidium|cesium|hydrogen\s*maser|"
+            r"frequency\s*standard|gps\s*disciplined|precision\s*timing|"
+            r"time\s*reference|network\s*timing)\b",
+            blob,
+        )
+    )
+
+
+def _timing_diversity_prompts(topic: str, g: str, alt: str) -> list[tuple[str, str, str]]:
+    t = topic or alt or "atomic clocks"
+    return [
+        ("D1", _q("rubidium atomic clock", "manufacturer", g, "official"), "manufacturers"),
+        ("D2", _q("cesium frequency standard", "producer", g, "corporate"), "manufacturers"),
+        ("D3", _q("hydrogen maser", "manufacturer", g, "official", "site"), "manufacturers"),
+        ("D4", _q("GPS disciplined oscillator", "vendor", g), "integrators"),
+        ("D5", _q("network timing", "synchronization", "equipment", g), "integrators"),
+        ("D6", _q("telecom timing", "synchronization", "vendor", g), "integrators"),
+        ("D7", _q("precision time", "frequency", "standard", g), "manufacturers"),
+        ("D8", _q("NTP time server", "atomic", "reference", g), "manufacturers"),
+        ("D9", _q("phase noise", "oscillator", "manufacturer", g), "manufacturers"),
+        ("D10", _q(t, "timing", "solutions", g, "company"), "integrators"),
+    ]
+
+
+def _is_cnc_sim_market(market: str, terms: list[str]) -> bool:
+    blob = f"{market} {' '.join(terms)}".lower()
+    return bool(
+        re.search(
+            r"\b(?:g[\s-]?code|cnc\s*simul|machining\s*simul|cam\s*software|"
+            r"toolpath\s*verif|nc\s*simul|post[\s-]?processor)\b",
+            blob,
+        )
+    )
+
+
+def _cnc_diversity_prompts(topic: str, g: str, alt: str) -> list[tuple[str, str, str]]:
+    t = topic or alt or "CNC simulation"
+    return [
+        ("D1", _q("G-code verification", "software", g, "vendor"), "software_vendors"),
+        ("D2", _q("CNC machining simulation", "software", g, "developer"), "software_vendors"),
+        ("D3", _q("CAM software", "machining simulation", g, "official"), "software_vendors"),
+        ("D4", _q("toolpath verification", "platform", g, "corporate"), "software_vendors"),
+        ("D5", _q("NC program simulation", "vendor", g), "software_vendors"),
+        ("D6", _q("virtual machining", "simulation", g, "company"), "software_vendors"),
+        ("D7", _q("CNC collision detection", "software", g), "software_vendors"),
+        ("D8", _q("post processor", "verification", g, "developer"), "integrators"),
+        ("D9", _q(t, "software", g, "official", "website"), "software_vendors"),
+        ("D10", _q("machine simulation", "CAD CAM", g, "vendor"), "software_vendors"),
+    ]
+
+
+def _is_chemical_market(market: str, terms: list[str]) -> bool:
+    # Tight signals only — must NOT fire on battery terms like "lithium polymer"/"LiPo".
+    blob = f"{market} {' '.join(terms)}".lower()
+    if re.search(r"\b(?:batter\w*|lipo|li-?ion|lithium|cell|bms|drone|uav)\b", blob):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:ethylene|olefin|polyolefin|petrochem\w*|bioethanol|"
+            r"polyethylene|polypropylene|feedstock|specialty\s+chemical)\b",
+            blob,
+        )
+    )
+
+
+def _chemical_diversity_prompts(topic: str, g: str, alt: str) -> list[tuple[str, str, str]]:
+    """Chemical/materials queries — driven by the actual market topic (never hardcoded)."""
+    t = topic or alt or "chemical"
+    a = alt or topic or t
+    return [
+        ("D1", _q(t, "producer", g, "official", "site"), "manufacturers"),
+        ("D2", _q(t, "manufacturing", "plant", g), "manufacturers"),
+        ("D3", _q(t, "technology", "company", g, "corporate"), "integrators"),
+        ("D4", _q(a, "manufacturer", g, "official"), "manufacturers"),
+        ("D5", _q(t, "production", "plant", g, "operator"), "manufacturers"),
+        ("D6", _q(t, "manufacturer", g, "corporate", "website"), "manufacturers"),
+        ("D7", _q(t, "company", g, "headquarters", "profile"), "manufacturers"),
+        ("D8", _q(t, "feedstock", "raw material", "supplier", g), "suppliers"),
+        ("D9", _q(a, "producer", g, "facility"), "manufacturers"),
+        ("D10", _q(t, "distributor", g, "official"), "distributors"),
+    ]
+
+
 def _push(
     out: list[dict[str, str]],
     seen: set[str],
@@ -82,8 +198,8 @@ def _generic_diversity_prompts(topic: str, g: str, alt: str) -> list[tuple[str, 
     return [
         ("D1", _q(topic, "manufacturer", g, "official", "website"), "manufacturers"),
         ("D2", _q(topic, "manufacturing", "company", g, "corporate", "site"), "manufacturers"),
-        ("D3", _q("contract manufacturing", topic, g, "GMP"), "cdmo"),
-        ("D4", _q(topic, "exporter", g, "certified", "company"), "exporters"),
+        ("D3", _q(topic, "supplier", g, "official", "corporate", "site"), "suppliers"),
+        ("D4", _q(topic, "exporter", g, "official", "company"), "exporters"),
         ("D5", _q(topic, "company", g, "headquarters", "official", "site"), "manufacturers"),
         ("D6", _q(topic, "subsidiary", g, "corporate", "profile"), "manufacturers"),
         ("D7", _q(alt or topic, "producer", g, "plant", "facility"), "manufacturers"),
@@ -139,6 +255,14 @@ def build_volume_prompts(
         buckets = _pharma_diversity_prompts(g)
     elif _is_cyber_market(market, terms):
         buckets = _cyber_diversity_prompts(g, topic)
+    elif _is_chemical_market(market, terms):
+        buckets = _chemical_diversity_prompts(topic, g, alt)
+    elif _is_facade_market(market, terms):
+        buckets = _facade_diversity_prompts(topic, g, alt)
+    elif _is_timing_market(market, terms):
+        buckets = _timing_diversity_prompts(topic, g, alt)
+    elif _is_cnc_sim_market(market, terms):
+        buckets = _cnc_diversity_prompts(topic, g, alt)
     else:
         buckets = _generic_diversity_prompts(topic, g, alt)
 

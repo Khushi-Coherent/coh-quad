@@ -23,6 +23,11 @@ OPENCODE_FALLBACK_MODELS = [
     ).split(",")
     if m.strip()
 ]
+LLM_FALLBACK_TO_OPENCODE = os.getenv("LLM_FALLBACK_TO_OPENCODE", "true").strip().lower() in (
+    "true",
+    "1",
+    "yes",
+)
 
 
 def _opencode_skip_response_format(model: str) -> bool:
@@ -30,7 +35,7 @@ def _opencode_skip_response_format(model: str) -> bool:
     m = (model or "").lower()
     return any(x in m for x in ("deepseek", "nemotron", "free", "big-pickle"))
 
-DEFAULT_COMPILER_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_COMPILER_MODEL = "claude-sonnet-4-6"
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 OPENCODE_ZEN_CHAT_URL = "https://opencode.ai/zen/v1/chat/completions"
@@ -48,6 +53,31 @@ def _opencode_key() -> str:
     if LLM_PROVIDER == "opencode" and _key_ok(ANTHROPIC_API_KEY):
         return ANTHROPIC_API_KEY
     return ""
+
+
+def _anthropic_quota_exceeded(status: int, detail: str) -> bool:
+    d = (detail or "").lower()
+    if status not in (400, 402, 403, 429):
+        return False
+    return any(
+        x in d
+        for x in (
+            "usage limit",
+            "rate limit",
+            "quota",
+            "billing",
+            "credit balance",
+            "insufficient",
+        )
+    )
+
+
+def _opencode_fallback_model(requested: str | None) -> str:
+    """When falling back from Anthropic, ignore claude-* model ids."""
+    req = (requested or "").strip()
+    if req and "claude" not in req.lower():
+        return req
+    return OPENCODE_MODEL
 
 
 def is_configured() -> bool:
@@ -153,12 +183,28 @@ def _stub_complete(_system: str, _user: str) -> str:
 
 
 def _post_json(url: str, headers: dict, body: dict) -> dict:
+    import time
+
+    import httpx
     from vendor_intel.clients.http_proxy import httpx_client
 
-    with httpx_client(timeout=_TIMEOUT, skip_pool=True) as client:
-        r = client.post(url, headers=headers, json=body)
-        r.raise_for_status()
-        return r.json()
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            with httpx_client(timeout=_TIMEOUT, skip_pool=True) as client:
+                r = client.post(url, headers=headers, json=body)
+                r.raise_for_status()
+                return r.json()
+        except (httpx.ConnectError, httpx.NetworkError, OSError) as exc:
+            last_exc = exc
+            err = str(exc).lower()
+            if attempt < 2 and ("getaddrinfo" in err or getattr(exc, "errno", None) == 11001):
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("post_json failed")
 
 
 def _anthropic_complete(system: str, user: str, model: str, max_tokens: int) -> str:
@@ -312,9 +358,21 @@ def llm_complete(
     except httpx.HTTPStatusError as e:
         detail = ""
         try:
-            detail = e.response.text[:300]
+            detail = e.response.text[:500]
         except Exception:
             pass
+        if (
+            LLM_PROVIDER == "anthropic"
+            and LLM_FALLBACK_TO_OPENCODE
+            and _opencode_key()
+            and _anthropic_quota_exceeded(e.response.status_code, detail)
+        ):
+            fb = _opencode_fallback_model(model)
+            print(
+                f"  [llm] Anthropic limit hit — falling back to OpenCode ({fb})",
+                flush=True,
+            )
+            return _opencode_complete(system, user, fb, max_tokens)
         return json.dumps(
             {
                 "error": f"http_{e.response.status_code}: {detail or str(e)}",

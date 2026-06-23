@@ -177,14 +177,15 @@ search:
   ddg_worker_count: 2
   ddg_request_delay_min: 3.0
   ddg_request_delay_max: 8.0
-  widen_if_unique_entities_lt: 180
-  yield_stop_threshold: 0.08
-  low_yield_consecutive: 8
-  discovery_yield_min_unique: 120
+  widen_if_unique_entities_lt: 250
+  yield_stop_threshold: 0.05
+  low_yield_consecutive: 10
+  discovery_yield_min_unique: 200
+  discovery_force_widen_below: 80
 
 discovery:
   prompt_count: 12
-  target_unique_companies: 250
+  target_unique_companies: 280
   target_solid_companies: 120
   volume_prompt_count: 40
   widen_loop_max: 2
@@ -233,9 +234,11 @@ listing:
 llm:
   provider: anthropic
   max_calls_per_run: 1
-  compiler_model: claude-sonnet-4-20250514
-  batch_model: claude-3-5-haiku-latest
-  classifier_model: claude-sonnet-4-20250514
+  compiler_model: claude-haiku-4-5-20251001
+  batch_model: claude-haiku-4-5-20251001
+  classifier_model: claude-haiku-4-5-20251001
+  # Phase 1 market map needs large JSON — Sonnet; keep Haiku for compile/classify
+  market_map_model: claude-sonnet-4-6
 
 enrichment:
   wikidata: true

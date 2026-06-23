@@ -80,8 +80,57 @@ def _coerce_seed_list(raw: Any) -> list[dict[str, str]]:
     return out
 
 
+def _sanitize_chemical_scope_negatives(scope: dict[str, Any], query: str) -> dict[str, Any]:
+    """
+    LLM sometimes adds 'petrochemical', 'polymer', 'fossil' as negatives for ethylene markets,
+    which drops real participants. Keep junk-page negatives only.
+    """
+    blob = f"{scope.get('market') or ''} {query}".lower()
+    if not re.search(
+        r"\b(?:ethylene|bio[\s-]?based|biobased|renewable\s+ethylene|green\s+ethylene|"
+        r"bioethylene|petrochemical|polymer)\b",
+        blob,
+    ):
+        return scope
+    drop = {
+        "petrochemical",
+        "polymer",
+        "plastic",
+        "ethylene",
+        "chemical",
+        "chemicals",
+        "fossil",
+        "crude oil",
+        "natural gas",
+        "conventional",
+        "non-renewable",
+        "coal",
+        "fracking",
+    }
+    raw = scope.get("negative_keywords") or []
+    cleaned = [k for k in raw if str(k).strip().lower() not in drop]
+    if len(cleaned) < len(raw):
+        print(
+            f"  [llm] Removed {len(raw) - len(cleaned)} counterproductive negative_keywords "
+            f"for chemical/ethylene market",
+            flush=True,
+        )
+    scope["negative_keywords"] = cleaned or [
+        "wikipedia",
+        "market report",
+        "market research",
+        "directory",
+        "news",
+        "blog",
+    ]
+    return scope
+
+
 def ensure_seed_companies(scope: dict[str, Any], query: str) -> int:
     """Guarantee at least 4 seed companies so Phase 2 is not search-only."""
+    from vendor_intel.discovery.tier1_registry import inject_tier1_into_scope
+
+    inject_tier1_into_scope(scope, query)
     existing = _coerce_seed_list(scope.get("seed_companies") or scope.get("seeds"))
     if len(existing) >= 4:
         scope["seed_companies"] = existing
@@ -218,6 +267,7 @@ def coerce_compiler_payload(
             "news",
             "blog",
         ]
+    scope = _sanitize_chemical_scope_negatives(scope, query)
 
     funnel = payload.get("funnel_prompts") if isinstance(payload.get("funnel_prompts"), list) else []
     discovery = payload.get("discovery_prompts") or payload.get("prompts") or []
