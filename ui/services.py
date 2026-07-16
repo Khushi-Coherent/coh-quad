@@ -102,6 +102,8 @@ def run_full_pipeline(
     profile: str,
     *,
     cap: str | None = None,
+    brief: str = "",
+    scope: dict[str, Any] | None = None,
     log_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     from run_query import run_one_query, _parse_input
@@ -115,13 +117,35 @@ def run_full_pipeline(
 
         settings = apply_cap(settings, cap)
 
-    # Let users type "Market | Country | Section A; Section B" in the query box.
-    market, q_country, sections = _parse_input(query)
-    use_country = (
-        country.strip()
-        if country and country.strip() and country.strip().lower() != "global"
-        else q_country
-    )
+    exclude: list[str] = []
+    definition = ""
+    if scope:
+        # Pre-interpreted (and possibly user-edited) scope from the confirmation step.
+        market = str(scope.get("market") or "")
+        use_country = str(scope.get("geography") or country or "global")
+        sections = list(scope.get("sections") or [])
+        exclude = list(scope.get("exclude") or [])
+        definition = str(scope.get("definition") or "")
+    elif brief and brief.strip():
+        # Detailed-brief mode: let the AI interpret what to include / exclude.
+        from vendor_intel.funnel.brief_interpreter import interpret_brief
+
+        spec = interpret_brief(brief, settings)
+        market = spec["market"]
+        use_country = (
+            country.strip() if country and country.strip().lower() != "global" else spec["geography"]
+        )
+        sections = spec["sections"]
+        exclude = spec["exclude"]
+        definition = spec["definition"]
+    else:
+        # Let users type "Market | Country | Section A; Section B" in the query box.
+        market, q_country, sections = _parse_input(query)
+        use_country = (
+            country.strip()
+            if country and country.strip() and country.strip().lower() != "global"
+            else q_country
+        )
     classify_cap, enrich_cap = pipeline_caps(settings, country=use_country)
 
     def _noop(_: str) -> None:
@@ -136,6 +160,8 @@ def run_full_pipeline(
             enrich_limit=enrich_cap,
             classify_limit=classify_cap,
             sections=sections,
+            exclude_segments=exclude,
+            market_definition=definition,
         )
     return result
 
@@ -222,6 +248,8 @@ class JobRunner:
         profile: str = "quality",
         cap: str | None = None,
         with_search: bool = False,
+        brief: str = "",
+        scope: dict[str, Any] | None = None,
     ) -> bool:
         if session_state.get(self.state_key, {}).get("running") or pipeline_is_busy():
             return False
@@ -255,7 +283,7 @@ class JobRunner:
             try:
                 if job_type == "pipeline":
                     result = run_full_pipeline(
-                        query, country, profile, cap=cap, log_callback=on_log
+                        query, country, profile, cap=cap, brief=brief, scope=scope, log_callback=on_log
                     )
                     job["result"] = result
                     llm = result.get("llm_usage") or {}

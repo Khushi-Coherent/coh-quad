@@ -11,6 +11,9 @@ import httpx
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "YOUR_ANTHROPIC_API_KEY_HERE")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_CHAT_URL = "https://api.deepseek.com/chat/completions"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY_HERE")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "YOUR_GROQ_API_KEY_HERE")
 OPENCODE_API_KEY = os.getenv("OPENCODE_API_KEY", "")
@@ -81,6 +84,8 @@ def _opencode_fallback_model(requested: str | None) -> str:
 
 
 def is_configured() -> bool:
+    if LLM_PROVIDER == "deepseek":
+        return _key_ok(DEEPSEEK_API_KEY)
     if LLM_PROVIDER == "gemini":
         return _key_ok(GEMINI_API_KEY)
     if LLM_PROVIDER == "groq":
@@ -319,6 +324,29 @@ def _opencode_complete(system: str, user: str, model: str, max_tokens: int) -> s
     )
 
 
+def _deepseek_complete(system: str, user: str, model: str, max_tokens: int) -> str:
+    """DeepSeek official API (platform.deepseek.com) — OpenAI-compatible chat completions."""
+    body = {
+        "model": model or DEEPSEEK_MODEL,
+        "max_tokens": max(256, min(int(max_tokens), 8192)),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+    }
+    # deepseek-chat supports JSON mode; deepseek-reasoner does not.
+    if "reasoner" not in (model or DEEPSEEK_MODEL).lower():
+        body["response_format"] = {"type": "json_object"}
+    data = _post_json(
+        DEEPSEEK_CHAT_URL,
+        {"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "content-type": "application/json"},
+        body,
+    )
+    choices = data.get("choices") or []
+    return str(choices[0].get("message", {}).get("content", "")) if choices else ""
+
+
 def _groq_complete(system: str, user: str, model: str, max_tokens: int) -> str:
     data = _post_json(
         "https://api.groq.com/openai/v1/chat/completions",
@@ -348,6 +376,8 @@ def llm_complete(
     if not is_configured():
         return _stub_complete(system, user)
     try:
+        if LLM_PROVIDER == "deepseek":
+            return _deepseek_complete(system, user, model or DEEPSEEK_MODEL, max_tokens)
         if LLM_PROVIDER == "gemini":
             return _gemini_complete(system, user, model or DEFAULT_GEMINI_MODEL)
         if LLM_PROVIDER == "groq":

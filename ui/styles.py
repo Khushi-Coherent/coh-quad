@@ -60,6 +60,21 @@ html, body, [class*="css"] {
     margin-right: 0.35rem;
     margin-bottom: 0.35rem;
 }
+.section-head {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #0f172a;
+    background: linear-gradient(90deg, #f0fdfa 0%, #ffffff 100%);
+    border-left: 4px solid #0d9488;
+    border-radius: 0 8px 8px 0;
+    padding: 0.55rem 0.9rem;
+    margin: 1.4rem 0 0.5rem 0;
+}
+.section-head .count {
+    color: #0d9488;
+    font-weight: 600;
+    font-size: 0.95rem;
+}
 .status-ok { color: #059669; font-weight: 600; }
 .status-warn { color: #d97706; font-weight: 600; }
 .status-fail { color: #dc2626; font-weight: 600; }

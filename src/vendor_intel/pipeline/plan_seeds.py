@@ -39,15 +39,61 @@ def seed_companies_from_scope(scope: dict[str, Any]) -> list[dict[str, str]]:
     return rows
 
 
+def _nk(s: str) -> str:
+    import re
+
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _clean_domain(d: str) -> str:
+    d = str(d or "").strip().lower()
+    d = d.removeprefix("http://").removeprefix("https://").removeprefix("www.").split("/")[0].strip()
+    return d
+
+
+def _llm_seed_domains(names: list[str], settings: Any) -> dict[str, str]:
+    """Resolve company names to official domains from LLM knowledge (reliable; avoids the junk
+    that degraded web search returns - HP Lubricants->hp.com, Idemitsu->poki.com, etc.).
+    Returns {normalized_name: domain}."""
+    try:
+        from vendor_intel.clients.claude import ClaudeClient
+
+        c = ClaudeClient(settings)
+        if not getattr(c, "available", False):
+            return {}
+        sys = (
+            "For each company, return its single OFFICIAL primary website domain (lowercase, no "
+            "http/www, no path). Use the company's REAL corporate domain - e.g. Castrol->castrol.com, "
+            "HP Lubricants->hpcl.in, Idemitsu->idemitsu.com, Safety-Kleen->safety-kleen.com, "
+            "Gulf Oil->gulfoil.com. NEVER a directory, marketplace, news, or unrelated company. If you "
+            'are not confident, use "". '
+            'Return ONLY JSON: {"domains":[{"name":"<exact input name>","domain":"<domain or empty>"}]}'
+        )
+        user = "COMPANIES:\n" + "\n".join(f"- {n}" for n in names)
+        out = c.complete_json(sys, user, model="claude-haiku-4-5-20251001", max_tokens=2048)
+        rows = out.get("domains") if isinstance(out, dict) else out
+        m: dict[str, str] = {}
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            nm, dom = _nk(r.get("name")), _clean_domain(r.get("domain"))
+            if nm and dom and "." in dom:
+                m[nm] = dom
+        return m
+    except Exception:
+        return {}
+
+
 async def resolve_user_seeds(
     names: list[str], settings: Any, country: str = "global"
 ) -> tuple[list[dict[str, str]], list[str]]:
     """Resolve analyst-provided company names to {canonical_name, primary_domain}.
 
-    Returns (resolved, unresolved_names). One quick search per name finds the
-    official domain so the company can be enriched/classified; names with no
-    findable official site are returned in unresolved_names (reported to the user).
+    LLM knowledge first (accurate official domains for known companies), then a web-search
+    fallback for any the model doesn't know. Returns (resolved, unresolved_names).
     """
+    import asyncio
+
     from vendor_intel.clients.search_router import FreeSearchRouter
     from vendor_intel.discovery.company_registry import (
         is_blocklisted_domain,
@@ -58,11 +104,21 @@ async def resolve_user_seeds(
     clean = [str(n).strip() for n in (names or []) if str(n).strip()]
     if not clean:
         return [], []
+
+    # Pass 1: official domains from LLM knowledge (reliable; one call, no web search).
+    llm_map = await asyncio.to_thread(_llm_seed_domains, clean, settings)
+
     router = FreeSearchRouter(settings)
     geo = (country or "global").strip()
     out: list[dict[str, str]] = []
     unresolved: list[str] = []
     for name in clean:
+        dom = llm_map.get(_nk(name), "")
+        if dom and not is_blocklisted_domain(dom):
+            out.append({"canonical_name": name, "primary_domain": dom, "company_function": ""})
+            print(f"  [seeds] resolved '{name}' -> {dom} (LLM)", flush=True)
+            continue
+        # Pass 2: web-search fallback for names the model didn't know.
         q = f"{name} official website" + (f" {geo}" if geo and geo.lower() != "global" else "")
         try:
             rows = await router.search(q, market=name, geo=geo, search_topic=name, discovery_mode=False)
@@ -73,13 +129,12 @@ async def resolve_user_seeds(
             d = domain_from_url(getattr(r, "link", "") or "")
             if d and not is_blocklisted_domain(d) and d not in cands:
                 cands.append(d)
-        # Only accept a domain that actually matches the company name — never grab the top
-        # unrelated result (that put mercadopago.com.br under 'V-TEX', a directory under
-        # 'Donadon'). Unmatched names are reported as unresolved (honest), not mis-attached.
+        # Only accept a domain that actually matches the company name — never grab an unrelated
+        # top result (that put mercadopago.com.br under 'V-TEX', a directory under 'Donadon').
         dom = resolve_official_domain(name, cands)
         if dom:
             out.append({"canonical_name": name, "primary_domain": dom, "company_function": ""})
-            print(f"  [seeds] resolved '{name}' -> {dom}", flush=True)
+            print(f"  [seeds] resolved '{name}' -> {dom} (search)", flush=True)
         else:
             unresolved.append(name)
             print(f"  [seeds] could not resolve an official domain for '{name}'", flush=True)

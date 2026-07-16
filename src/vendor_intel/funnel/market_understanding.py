@@ -266,42 +266,76 @@ def enumerate_market_players(
     if not getattr(claude, "available", False):
         return []
     seg_lines = "\n".join(f"- {s}" for s in (sections or []) if str(s).strip())
-    user = (
+    head = (
         f"Market: {market}\nGeography: {geo or 'global'}\n"
         + (f"Definition: {market_definition}\n" if market_definition else "")
         + (f"Segments to cover:\n{seg_lines}\n" if seg_lines else "")
-        + "List every real company you are confident operates in this market."
     )
+    # Multiple framings (pure LLM, no web search), deduped by domain. Each framing attacks a
+    # different recall blind-spot: the comprehensive sweep, the brand-majors plain search misses,
+    # the SMALLER/REGIONAL players a global list overlooks, and an exhaustive per-segment pass.
+    framings = [
+        head + "List every real company you are confident operates in this market.",
+        head
+        + (
+            "Now list the 30-50 LARGEST and most DOMINANT companies in this market — the "
+            "brand-recognised global and regional MAJORS and publicly-listed leaders that any "
+            "analyst would name first (oil supermajors, the biggest operators/manufacturers, etc.). "
+            "These rarely show market keywords on their homepage, so they are easy to miss — be "
+            "exhaustive. Give each company's correct OFFICIAL domain."
+        ),
+        head
+        + (
+            "Now list the SMALLER, SPECIALISED, and REGIONAL players that a global top-list "
+            "overlooks: niche manufacturers and component suppliers, regional/national operators, "
+            "distributors, integrators, and service providers. Cover EVERY world region explicitly "
+            "— North America, Latin America, Europe, the Middle East, Africa, and Asia-Pacific — "
+            "naming country-level and emerging-market firms, not just US/EU ones. Be exhaustive; aim "
+            "for 40+ companies. Give each company's correct OFFICIAL domain."
+        ),
+    ]
+    # (A 4th per-segment framing was dropped for cost — 3 framings is the balanced setting.)
     models = _market_map_models(settings)
-    raw: Any = None
-    for model in models:
-        try:
-            # 8192 tokens — a 40-80 company list overflows 4096 and truncates to invalid JSON.
-            raw = claude.complete_json(_PLAYERS_SYSTEM, user, model=model, max_tokens=8192)
-            if isinstance(raw, dict) and isinstance(raw.get("companies"), list) and raw["companies"]:
-                break
-        except Exception:
-            continue
-    data = raw if isinstance(raw, dict) else {}
-    rows = data.get("companies") if isinstance(data.get("companies"), list) else []
+
+    def _enumerate_once(user: str) -> list[dict]:
+        for model in models:
+            try:
+                # 8192 tokens — a 40-80 company list overflows 4096 and truncates to invalid JSON.
+                raw = claude.complete_json(_PLAYERS_SYSTEM, user, model=model, max_tokens=8192)
+                if isinstance(raw, dict) and isinstance(raw.get("companies"), list) and raw["companies"]:
+                    return raw["companies"]
+            except Exception:
+                continue
+        return []
+
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        name = str(r.get("canonical_name") or r.get("name") or "").strip()
-        dom = str(r.get("primary_domain") or r.get("domain") or "").strip().lower()
-        dom = dom.removeprefix("http://").removeprefix("https://").removeprefix("www.").split("/")[0]
-        if not name or not dom or "." not in dom or dom in seen:
-            continue
-        seen.add(dom)
-        out.append(
-            {
-                "canonical_name": name,
-                "primary_domain": dom,
-                "company_function": str(r.get("company_function") or "").strip(),
-            }
-        )
+    major_doms: set[str] = set()  # domains named in the majors-focused framing (index 1)
+    for idx, user in enumerate(framings):
+        for r in _enumerate_once(user):
+            if not isinstance(r, dict):
+                continue
+            name = str(r.get("canonical_name") or r.get("name") or "").strip()
+            dom = str(r.get("primary_domain") or r.get("domain") or "").strip().lower()
+            dom = dom.removeprefix("http://").removeprefix("https://").removeprefix("www.").split("/")[0]
+            if not name or not dom or "." not in dom:
+                continue
+            if idx == 1:
+                major_doms.add(dom)
+            if dom in seen:
+                continue
+            seen.add(dom)
+            out.append(
+                {
+                    "canonical_name": name,
+                    "primary_domain": dom,
+                    "company_function": str(r.get("company_function") or "").strip(),
+                }
+            )
+    # Mark the brand-recognised majors so the export gate can protect them from over-strict
+    # relevance drops (a dominant operator must never be silently filtered out).
+    for o in out:
+        o["is_major"] = o["primary_domain"] in major_doms
     return out
 
 

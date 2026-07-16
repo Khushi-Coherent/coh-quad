@@ -11,11 +11,18 @@ Or:
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+# The pipeline runs in a background worker thread, which has no Streamlit ScriptRunContext.
+# Streamlit logs a harmless WARNING for every widget/state touch from that thread, which floods
+# the console during a run. These are explicitly documented as safe to ignore — quiet all
+# Streamlit warnings (ERROR/CRITICAL still surface).
+logging.getLogger("streamlit").setLevel(logging.ERROR)
 
 from ui.bootstrap import (
     ROOT,
@@ -60,14 +67,14 @@ JOB_RUNNER = JobRunner("active_job")
 # Helpers
 # ---------------------------------------------------------------------------
 PROFILE_HELP = {
-    "quality": "Strict export gate — CEO-ready CSV, fewer rows.",
-    "balanced": "Middle ground between quality and recall.",
-    "recall": "More companies exported; noisier results.",
+    "quality": "Highest-quality export — fewer, well-verified companies.",
+    "balanced": "Balance between quality and coverage.",
+    "recall": "Maximum coverage — more companies, lighter filtering.",
 }
 
 PHASES = [
-    ("1", "Market plan", "LLM maps the market, keywords, seeds"),
-    ("2", "Discovery", "Web search finds candidate companies"),
+    ("1", "Market plan", "AI maps the market and its value chain"),
+    ("2", "Discovery", "Finds the companies active in the market"),
     ("3", "Enrichment", "Site crawl + signals extraction"),
     ("4", "Classification", "LLM assigns role & relevance"),
     ("5", "Export", "Quality filter → CSV"),
@@ -178,11 +185,10 @@ def _live_job_status() -> None:
             for note in notes:
                 st.markdown(f"- {note}")
             scope = manifest.get("scope") or {}
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Discovery prompts", len(manifest.get("discovery_prompts") or []))
-            c2.metric("Seed companies", len(scope.get("seed_companies") or []))
-            c3.metric("Include keywords", len(scope.get("include_keywords") or []))
-            c4.metric("Value-chain layers", len(scope.get("value_chain_layers") or []))
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Market segments", len(scope.get("value_chain_layers") or []))
+            c2.metric("Search angles", len(manifest.get("discovery_prompts") or []))
+            c3.metric("Market keywords", len(scope.get("include_keywords") or []))
             defn = str(scope.get("market_definition") or "").strip()
             if defn:
                 st.markdown("**Market definition**")
@@ -254,74 +260,154 @@ def page_home() -> None:
         st.markdown("### Latest results")
         latest = csvs[0]
         try:
-            df = pd.read_csv(latest)
-            st.caption(str(latest.name))
-            st.dataframe(df.head(8), width="stretch", hide_index=True)
+            secs, _ = _parse_sectioned_csv(latest)
+            n_companies = sum(len(rows) for n, rows in secs if "not verified" not in n.lower())
+            seg_names = [n for n, rows in secs if rows and "not verified" not in n.lower()]
+            st.markdown(
+                f'<div class="result-card"><strong>{latest.name.replace(".csv", "").replace("_", " ").title()}</strong>'
+                f" — {n_companies} companies across {len(seg_names)} segments</div>",
+                unsafe_allow_html=True,
+            )
+            st.caption("Open **Market Landscape** to view and present the full breakdown.")
         except Exception as exc:
             st.warning(f"Could not preview {latest.name}: {exc}")
+
+
+def _profile_cap_picker(key_prefix: str) -> tuple[str, str]:
+    from vendor_intel.pipeline.cap_profiles import CAP_TIERS, DEFAULT_CAP, cap_keys
+
+    colp, colc = st.columns(2)
+    with colp:
+        profile = st.selectbox(
+            "Pipeline profile", ["quality", "balanced", "recall"], index=0,
+            help=PROFILE_HELP["quality"], key=f"{key_prefix}profile",
+        )
+    with colc:
+        _caps = cap_keys()
+        cap = st.selectbox(
+            "Result cap (how many companies)", _caps, index=_caps.index(DEFAULT_CAP),
+            format_func=lambda k: f"{CAP_TIERS[k]['label']} — {CAP_TIERS[k]['approx']}",
+            help="Bigger cap = more companies + more discovery, slower run.", key=f"{key_prefix}cap",
+        )
+    st.caption(PROFILE_HELP.get(profile, ""))
+    _t = CAP_TIERS[cap]
+    st.caption(f"**{_t['label']}** cap → {_t['approx']}, {_t['time']}.")
+    return profile, cap
 
 
 def page_run_pipeline() -> None:
     render_hero("Run Pipeline", "Full 5-phase run — typically 15–25 minutes per market query.")
 
-    warnings = env_warnings()
-    for w in warnings:
+    for w in env_warnings():
         st.warning(w)
 
-    with st.form("pipeline_form", border=True):
-        col1, col2 = st.columns([2, 1])
-        with col1:
-            query = st.text_input(
-                "Market query",
-                placeholder='e.g. "Atomic Clock Market" or "ERP vendors"',
-            )
-        with col2:
-            country = geography_input(key="run_country")
-            st.caption(f"Examples: {GEO_EXAMPLES}")
-        from vendor_intel.pipeline.cap_profiles import CAP_TIERS, DEFAULT_CAP, cap_keys
-
-        colp, colc = st.columns(2)
-        with colp:
-            profile = st.selectbox(
-                "Pipeline profile",
-                ["quality", "balanced", "recall"],
-                index=0,
-                help=PROFILE_HELP["quality"],
-            )
-        with colc:
-            _caps = cap_keys()
-            cap = st.selectbox(
-                "Result cap (how many companies)",
-                _caps,
-                index=_caps.index(DEFAULT_CAP),
-                format_func=lambda k: f"{CAP_TIERS[k]['label']} — {CAP_TIERS[k]['approx']}",
-                help="Bigger cap = more companies + more discovery, slower run.",
-            )
-        st.caption(PROFILE_HELP.get(profile, ""))
-        _t = CAP_TIERS[cap]
-        st.caption(
-            f"**{_t['label']}** cap → {_t['approx']}, {_t['time']} "
-            f"(discover≤{_t['discover']}, export≤{_t['export']})."
-        )
-        submitted = st.form_submit_button("Start pipeline run", type="primary", width="stretch")
-
+    mode = st.radio(
+        "How do you want to define the market?",
+        [
+            "Quick — market name (and, optionally, the segments)",
+            "Detailed brief — describe the value chain & what to include / exclude",
+        ],
+        help="Quick: type the market (e.g. 'Atomic Clock Market') or 'Market | Country | Segment A; "
+        "Segment B'. Detailed: paste a value-chain brief — the AI works out which segments to cover "
+        "and which to exclude, and you review it before the run starts.",
+    )
+    is_brief = mode.startswith("Detailed")
     job = st.session_state.active_job
-    if submitted:
-        if not query.strip():
-            st.error("Enter a market query.")
-        elif job.get("running") or pipeline_is_busy():
-            st.warning("A pipeline is already running — wait for it to finish.")
-        elif not JOB_RUNNER.start(
-            st.session_state,
-            job_type="pipeline",
-            query=query.strip(),
-            country=country,
-            profile=profile,
-            cap=cap,
-        ):
-            st.warning("Could not start — another pipeline may be running.")
+
+    # ---- Quick mode -------------------------------------------------------
+    if not is_brief:
+        st.session_state.pop("brief_spec", None)
+        with st.form("pipeline_form_quick", border=True):
+            col1, col2 = st.columns([2, 1])
+            with col1:
+                query = st.text_input(
+                    "Market query",
+                    placeholder='e.g. "Atomic Clock Market"  or  "Market | US | Segment A; Segment B"',
+                )
+            with col2:
+                country = geography_input(key="run_country")
+                st.caption(f"Examples: {GEO_EXAMPLES}")
+            profile, cap = _profile_cap_picker("quick_")
+            submitted = st.form_submit_button("Start pipeline run", type="primary", width="stretch")
+        if submitted:
+            if not query.strip():
+                st.error("Enter a market query.")
+            elif job.get("running") or pipeline_is_busy():
+                st.warning("A pipeline is already running — wait for it to finish.")
+            elif not JOB_RUNNER.start(
+                st.session_state, job_type="pipeline", query=query.strip(),
+                country=country, profile=profile, cap=cap,
+            ):
+                st.warning("Could not start — another pipeline may be running.")
+            else:
+                st.rerun()
+        _live_job_status()
+        return
+
+    # ---- Detailed-brief mode: Step 1 interpret, Step 2 review & run --------
+    st.markdown("**Step 1 — paste your market brief**")
+    brief = st.text_area(
+        "Market brief", height=240, label_visibility="collapsed", key="brief_text",
+        placeholder=(
+            "Describe the market and its value chain. List the functional entities (upstream "
+            "manufacturers, operators, ground/equipment, service providers), and say which to "
+            "INCLUDE and which to EXCLUDE for market sizing.\n\nThe AI reads this, then shows you "
+            "its interpretation to confirm before the run starts."
+        ),
+    )
+    if st.button("🔍 Interpret brief", type="secondary"):
+        if not brief.strip():
+            st.error("Paste a brief first.")
         else:
+            with st.spinner("Reading your brief with the AI…"):
+                from ui.bootstrap import load_settings
+                from vendor_intel.funnel.brief_interpreter import interpret_brief
+
+                st.session_state["brief_spec"] = interpret_brief(brief, load_settings("quality"))
+            for k in ("sp_market", "sp_geo", "sp_inc", "sp_exc", "sp_def"):
+                st.session_state.pop(k, None)
             st.rerun()
+
+    spec = st.session_state.get("brief_spec")
+    if spec:
+        st.divider()
+        st.markdown("**Step 2 — review the AI's interpretation, edit anything, then run**")
+        st.caption(f"Detected mode: **{spec.get('mode', 'standard')}**")
+        m = st.text_input("Market", value=spec.get("market", ""), key="sp_market")
+        g = st.text_input("Geography", value=spec.get("geography", "global") or "global", key="sp_geo")
+        c1, c2 = st.columns(2)
+        with c1:
+            inc = st.text_area(
+                "Segments to INCLUDE (one per line)",
+                value="\n".join(spec.get("sections") or []), height=150, key="sp_inc",
+            )
+        with c2:
+            exc = st.text_area(
+                "Segments to EXCLUDE (one per line)",
+                value="\n".join(spec.get("exclude") or []), height=150, key="sp_exc",
+            )
+        defn = st.text_area("Scope definition", value=spec.get("definition", ""), height=90, key="sp_def")
+        profile, cap = _profile_cap_picker("brief_")
+        if st.button("✅ Looks right — start run", type="primary", width="stretch"):
+            edited = {
+                "market": m.strip(),
+                "geography": g.strip() or "global",
+                "sections": [x.strip() for x in inc.splitlines() if x.strip()],
+                "exclude": [x.strip() for x in exc.splitlines() if x.strip()],
+                "definition": defn.strip(),
+            }
+            if not edited["market"]:
+                st.error("Market name is required.")
+            elif job.get("running") or pipeline_is_busy():
+                st.warning("A pipeline is already running — wait for it to finish.")
+            elif not JOB_RUNNER.start(
+                st.session_state, job_type="pipeline", query="",
+                country=edited["geography"], profile=profile, cap=cap, scope=edited,
+            ):
+                st.warning("Could not start — another pipeline may be running.")
+            else:
+                st.session_state.pop("brief_spec", None)
+                st.rerun()
 
     _live_job_status()
 
@@ -362,94 +448,114 @@ def page_phase1() -> None:
     _live_job_status()
 
 
+def _parse_sectioned_csv(path: Path) -> tuple[list[tuple[str, list[dict]]], list[str]]:
+    """Parse the export CSV into [(section_name, [company_dict, ...]), ...] respecting the
+    '=== Section (N) ===' headers and blank spacer rows. Returns (sections, header)."""
+    import csv
+
+    rows = list(csv.reader(path.open(encoding="utf-8")))
+    if not rows:
+        return [], []
+    header = rows[0]
+    sections: list[tuple[str, list[dict]]] = []
+    current: list[dict] | None = None
+    for r in rows[1:]:
+        if not r or not any(str(c).strip() for c in r):
+            continue
+        first = str(r[0]).strip()
+        if first.startswith("==="):
+            name = first.strip("= ").rsplit(" (", 1)[0].strip()
+            current = []
+            sections.append((name, current))
+            continue
+        if current is None:
+            current = []
+            sections.append(("Companies", current))
+        current.append(dict(zip(header, r)))
+    return sections, header
+
+
 def page_results() -> None:
-    render_hero("Results Explorer", "Browse, filter, and download demo CSV exports.")
+    render_hero("Market Landscape", "The company landscape by value-chain segment — ready to present.")
 
     csvs = list_result_csvs()
     if not csvs:
-        st.info(f"No CSV files in `{output_dir()}`. Run a pipeline first.")
+        st.info(f"No results yet. Run a market query first.")
         return
 
     names = [p.name for p in csvs]
-    default_idx = 0
-    if st.session_state.selected_csv in names:
-        default_idx = names.index(st.session_state.selected_csv)
-
-    selected_name = st.selectbox("Select result file", names, index=default_idx)
+    default_idx = names.index(st.session_state.selected_csv) if st.session_state.selected_csv in names else 0
+    selected_name = st.selectbox("Market", names, index=default_idx, format_func=lambda n: n.replace(".csv", "").replace("_", " ").title())
     selected = output_dir() / selected_name
     st.session_state.selected_csv = selected_name
 
-    try:
-        df = pd.read_csv(selected)
-    except Exception as exc:
-        st.error(f"Could not read CSV: {exc}")
+    sections, _ = _parse_sectioned_csv(selected)
+    if not sections:
+        st.error("Could not read this result file.")
         return
 
-    st.download_button(
-        "Download CSV",
-        selected.read_bytes(),
-        file_name=selected_name,
-        mime="text/csv",
-    )
+    market = (sections[0][1][0].get("Industry") if sections[0][1] else "") or selected_name.replace(".csv", "").replace("_", " ").title()
+    company_sections = [(n, rows) for n, rows in sections if "not verified" not in n.lower()]
+    total = sum(len(rows) for _, rows in company_sections)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Rows", len(df))
-    if "Role" in df.columns:
-        c2.metric("Unique roles", df["Role"].nunique())
-    if "Confidence" in df.columns:
-        c3.metric("Avg confidence", f"{df['Confidence'].mean():.2f}")
-    if "Quality_Score" in df.columns:
-        c4.metric("Avg quality", f"{df['Quality_Score'].mean():.2f}")
+    # ---- headline metrics ----
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        metric_card("Market", market)
+    with c2:
+        metric_card("Companies", str(total))
+    with c3:
+        metric_card("Segments", str(len(company_sections)))
 
-    col_a, col_b = st.columns(2)
-    with col_a:
-        role_filter = st.multiselect(
-            "Filter by role",
-            sorted(df["Role"].dropna().unique()) if "Role" in df.columns else [],
+    # ---- downloads ----
+    dl1, dl2 = st.columns(2)
+    with dl1:
+        st.download_button("⬇ Download Excel (CSV)", selected.read_bytes(), file_name=selected_name, mime="text/csv", width="stretch")
+    docx_path = selected.with_suffix(".docx")
+    with dl2:
+        if docx_path.exists():
+            st.download_button("⬇ Download Word document", docx_path.read_bytes(), file_name=docx_path.name,
+                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", width="stretch")
+
+    view = st.radio("View", ["Presentation", "Full table"], horizontal=True, label_visibility="collapsed")
+    search = st.text_input("Search company", "", placeholder="Filter companies by name…")
+
+    PRES_COLS = ["Company", "Role", "Functionality", "Summary", "Website"]
+
+    def _section_df(rows: list[dict]) -> "pd.DataFrame":
+        df = pd.DataFrame(rows)
+        if search:
+            mask = pd.Series(False, index=df.index)
+            for col in ("Company", "Brand", "Functionality", "Summary"):
+                if col in df.columns:
+                    mask |= df[col].astype(str).str.contains(search, case=False, na=False)
+            df = df[mask]
+        return df
+
+    if view == "Full table":
+        df = pd.DataFrame([r for _, rows in sections for r in rows])
+        df = _section_df(df.to_dict("records")) if search else df
+        st.dataframe(df, width="stretch", hide_index=True,
+                     column_config={"Website": st.column_config.LinkColumn("Website")})
+        return
+
+    # ---- presentation view: one clean table per section ----
+    for name, rows in sections:
+        df = _section_df(rows)
+        if df.empty:
+            continue
+        is_nv = "not verified" in name.lower()
+        st.markdown(f'<div class="section-head">{name} <span class="count">({len(df)})</span></div>', unsafe_allow_html=True)
+        if is_nv:
+            cols = [c for c in ("Company", "Summary", "Website") if c in df.columns]
+            show = df[cols].rename(columns={"Summary": "Why it could not be confirmed"})
+        else:
+            cols = [c for c in PRES_COLS if c in df.columns]
+            show = df[cols]
+        st.dataframe(
+            show, width="stretch", hide_index=True,
+            column_config={"Website": st.column_config.LinkColumn("Website", display_text=r"https?://(?:www\.)?([^/]+)")},
         )
-    with col_b:
-        search = st.text_input("Search company / brand", "")
-
-    filtered = df.copy()
-    if role_filter and "Role" in filtered.columns:
-        filtered = filtered[filtered["Role"].isin(role_filter)]
-    if search:
-        mask = pd.Series(False, index=filtered.index)
-        for col in ("Company", "Brand", "Key_Products", "Functionality", "Role_Description"):
-            if col in filtered.columns:
-                mask |= filtered[col].astype(str).str.contains(search, case=False, na=False)
-        filtered = filtered[mask]
-
-    st.dataframe(
-        filtered,
-        width="stretch",
-        hide_index=True,
-        column_config={
-            "Website": st.column_config.LinkColumn("Website"),
-            "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1),
-            "Quality_Score": st.column_config.ProgressColumn("Quality", min_value=0, max_value=1),
-        },
-    )
-
-    if "Role" in df.columns and not df["Role"].value_counts().empty:
-        st.markdown("### Role distribution")
-        st.bar_chart(df["Role"].value_counts())
-
-    json_path = selected.with_suffix(".json")
-    if json_path.exists():
-        with st.expander("Pipeline JSON summary"):
-            try:
-                summary = json.loads(json_path.read_text(encoding="utf-8"))
-                show_keys = (
-                    "query",
-                    "scope",
-                    "pipeline_profile",
-                    "elapsed_minutes",
-                    "llm_usage",
-                )
-                st.json({k: summary.get(k) for k in show_keys if k in summary})
-            except Exception:
-                st.caption("Could not parse JSON.")
 
 
 def page_batch() -> None:
@@ -587,8 +693,8 @@ with st.sidebar:
         [
             "Home",
             "Run Pipeline",
+            "Market Landscape",
             "Phase 1 Preview",
-            "Results",
             "Batch Run",
             "System Health",
         ],
@@ -601,8 +707,8 @@ with st.sidebar:
 PAGES = {
     "Home": page_home,
     "Run Pipeline": page_run_pipeline,
+    "Market Landscape": page_results,
     "Phase 1 Preview": page_phase1,
-    "Results": page_results,
     "Batch Run": page_batch,
     "System Health": page_health,
 }

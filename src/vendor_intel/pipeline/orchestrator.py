@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -200,12 +202,19 @@ async def run_pipeline(
     scope = load_scope_from_plan(str(plan_path) if plan_path else None)
     industry_kws = _industry_keywords(query_context, scope)
 
-    # Analyst-provided seed companies: resolve domains and guarantee them into the run.
-    user_seed_names = [
+    # Diagnostic: SEED AUDIT mode (SEED_AUDIT=1 or --seed-audit). Seeds are NOT pinned into the
+    # run — the system discovers purely on its own — and at the end we report which seed companies
+    # it found / kept / rejected. Temporary, for understanding the code's true recall.
+    seed_audit = os.getenv("SEED_AUDIT", "").strip().lower() in ("1", "true", "yes", "on")
+    audit_seed_names = [
         str(s).strip() for s in (query_context.get("seed_companies") or []) if str(s).strip()
     ]
+
+    # Analyst-provided seed companies: resolve domains and guarantee them into the run.
+    user_seed_names = audit_seed_names
     unresolved_seed_names: list[str] = []
-    if user_seed_names:
+    seed_domain_map: dict[str, str] = {}  # normalized seed name -> resolved domain
+    if user_seed_names and not seed_audit:
         from vendor_intel.pipeline.plan_seeds import (
             merge_user_seeds_into_scope,
             resolve_user_seeds,
@@ -214,16 +223,26 @@ async def run_pipeline(
         resolved_seeds, unresolved_seed_names = await resolve_user_seeds(
             user_seed_names, settings, country
         )
+        seed_domain_map = {
+            re.sub(r"[^a-z0-9]", "", str(s.get("canonical_name") or "").lower()): str(s.get("primary_domain") or "")
+            for s in resolved_seeds
+        }
         scope = merge_user_seeds_into_scope(scope, resolved_seeds)
         print(
             f"  [pipeline] {len(resolved_seeds)}/{len(user_seed_names)} analyst seeds "
             f"resolved and pinned into the run",
             flush=True,
         )
+    elif seed_audit:
+        print(
+            f"  [pipeline] SEED AUDIT mode — {len(audit_seed_names)} curated seeds NOT pinned "
+            f"(LLM enumeration still active); measuring whether the system surfaces them on its own",
+            flush=True,
+        )
 
-    # Widen the REAL-company base from the LLM's own knowledge (what GPT/Google would
-    # list). These are named, real companies — NOT web junk — so it boosts recall without
-    # loosening the relevance gate. They still go through normal enrichment + classification.
+    # Widen the REAL-company base from the LLM's own knowledge (what GPT/Google would list) —
+    # the brand-majors plain search misses. Runs even in seed-audit mode (the audit only unpins
+    # the curated seed FILE), so the audit measures whether the system surfaces majors on its own.
     if not recall and getattr(settings, "pipeline_enumerate_players", True):
         try:
             from vendor_intel.clients.claude import ClaudeClient
@@ -242,12 +261,35 @@ async def run_pipeline(
                 market_definition=str(scope.get("market_definition") or ""),
             )
             if players:
+                # Cost control: cap how many LLM-enumerated companies enter the run (each one
+                # later costs a classify call). Keep all majors, fill the rest up to the cap.
+                MAX_LLM_PLAYERS = 120
+                if len(players) > MAX_LLM_PLAYERS:
+                    _maj = [p for p in players if p.get("is_major")]
+                    _oth = [p for p in players if not p.get("is_major")]
+                    players = (_maj + _oth)[:MAX_LLM_PLAYERS]
                 before = len(scope.get("seed_companies") or [])
-                scope = merge_user_seeds_into_scope(scope, players)
+                # Keep CURATED seeds first so the processing cap never drops them for enumerated ones.
+                existing = list(scope.get("seed_companies") or [])
+                _have = {
+                    str(s.get("primary_domain") or "").lower().removeprefix("www.")
+                    for s in existing if isinstance(s, dict)
+                }
+                new_players = [
+                    p for p in players
+                    if str(p.get("primary_domain") or "").lower().removeprefix("www.") not in _have
+                ]
+                scope = dict(scope)
+                scope["seed_companies"] = existing + new_players
+                # Remember the brand-recognised majors so the export gate never silently drops them.
+                scope["major_player_names"] = sorted(
+                    {str(p.get("canonical_name") or "").strip() for p in players
+                     if p.get("is_major") and str(p.get("canonical_name") or "").strip()}
+                )
                 get_meter().add_market_understanding()
                 print(
-                    f"  [pipeline] enumerated {len(players)} known market players (LLM) "
-                    f"— seed pool {before} -> {len(scope.get('seed_companies') or [])}",
+                    f"  [pipeline] enumerated {len(players)} known market players (LLM, capped at "
+                    f"{MAX_LLM_PLAYERS}) — seed pool {before} -> {len(scope.get('seed_companies') or [])}",
                     flush=True,
                 )
         except Exception as exc:
@@ -601,6 +643,111 @@ async def run_pipeline(
         )
     if not recall and export_rejected:
         print(f"  [pipeline] {len(export_rejected)} rows dropped by quality_export", flush=True)
+
+    # GUARANTEE: every curated seed lands in the final dataset, in its assigned section
+    # (regardless of crawl/classification). Done before the role pass so they get summaries/roles.
+    if not recall and not seed_audit:
+        restored = _guarantee_seeds(final, unverified_companies, query_context, seed_domain_map)
+        if restored:
+            print(f"  [pipeline] guaranteed {restored} curated seed(s) into the final dataset", flush=True)
+
+    # Clear market-specific role + market-alignment functionality for each company (one light
+    # LLM pass). Companies the pass flags as clearly off-market are dropped from the export.
+    if not recall and getattr(settings, "pipeline_market_roles", True):
+        try:
+            from vendor_intel.clients.claude import ClaudeClient
+            from vendor_intel.pipeline.role_labels import (
+                assign_market_roles,
+                detect_multi_segments,
+                is_excluded_segment,
+                is_offmarket,
+                place_unverified_in_sections,
+            )
+
+            client = ClaudeClient(settings)
+            # Classify the not-yet-verified companies into their correct sections and fold them
+            # into the main dataset (no separate "Not Verified" section).
+            placed = place_unverified_in_sections(
+                unverified_companies, final, query_context, settings, client
+            )
+            if placed:
+                final.extend(placed)
+            if getattr(client, "available", False):
+                unverified_companies = []
+            labelled = assign_market_roles(final, query_context, settings, client)
+            # protect only the analyst's CURATED seed-file must-haves (not LLM-enumerated
+            # "seeds", which can legitimately be off-market for this query)
+            _curated_keys = {_nkey(n) for n in (query_context.get("seed_sections") or {})}
+
+            def _is_curated(c: dict) -> bool:
+                k = _nkey(c.get("company") or c.get("brand"))
+                return any(
+                    k and (k == cu or (len(k) >= 5 and k in cu) or (len(cu) >= 5 and cu in k))
+                    for cu in _curated_keys
+                )
+
+            # Brief sizing-scope: companies the role pass flagged as belonging to an EXCLUDED
+            # segment. Curated seeds are NEVER dropped (every seed must stay in the data); only
+            # non-seed companies are pruned, conservatively (cap a couple). Everything flagged is
+            # reported in the terminal so nothing leaves silently.
+            exclude_active = bool(query_context.get("exclude_segments"))
+            EXCLUDE_DROP_CAP = 2
+            flagged_seed: list[dict] = []   # curated seeds in an excluded segment — always kept
+            flagged_other: list[dict] = []  # non-seed, eligible for the capped prune
+
+            dropped = 0
+            for c in final:
+                if not c.get("is_relevant"):
+                    continue
+                if exclude_active and is_excluded_segment(c):
+                    (flagged_seed if _is_curated(c) else flagged_other).append(c)
+                    continue
+                if _is_curated(c):
+                    continue
+                if is_offmarket(c):
+                    c["is_relevant"] = False
+                    dropped += 1
+
+            all_flagged = flagged_seed + flagged_other
+            # capture the exclude reason before clearing labels (for the report)
+            _why = {
+                id(c): (str(c.get("market_role_detail") or "").strip() or "excluded segment")
+                for c in all_flagged
+            }
+            excl_dropped = flagged_other[:EXCLUDE_DROP_CAP]
+            for c in excl_dropped:
+                c["is_relevant"] = False
+            # kept-despite-flag (every seed + non-seeds beyond the cap): clear the 'Excluded-Segment'
+            # label so they read as normal entries.
+            for c in flagged_seed + flagged_other[EXCLUDE_DROP_CAP:]:
+                c["market_role"] = ""
+                c["market_role_detail"] = ""
+            if all_flagged:
+                print(
+                    f"  [brief] {len(all_flagged)} company(ies) flagged outside the sizing scope "
+                    f"(dropped {len(excl_dropped)}; {len(flagged_seed)} seed(s) always kept):",
+                    flush=True,
+                )
+                for c in all_flagged:
+                    nm = c.get("company") or c.get("brand") or ""
+                    st = (
+                        "DROPPED" if c in excl_dropped
+                        else "KEPT (seed)" if c in flagged_seed
+                        else "KEPT (cap reached - review for sizing)"
+                    )
+                    print(f"     - {nm}: {_why.get(id(c), '')} -> {st}", flush=True)
+
+            multi = detect_multi_segments(final, query_context, settings, client)
+            print(
+                f"  [pipeline] market roles: {labelled} labelled"
+                + (f", {dropped} off-market dropped" if dropped else "")
+                + (f", {multi} multi-segment players" if multi else "")
+                + (f", {len(placed)} unverified placed into sections" if placed else ""),
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"  [pipeline] market-role labelling skipped: {exc}", flush=True)
+
     print(f"  [pipeline] Total time: {elapsed / 60:.1f} min ({elapsed:.0f}s)", flush=True)
     print(
         f"  [pipeline] LLM calls: {llm_summary['llm_calls_total']} "
@@ -609,8 +756,16 @@ async def run_pipeline(
         flush=True,
     )
 
+    recall_audit_md = ""
+    if seed_audit and audit_seed_names:
+        recall_audit_md = _print_seed_audit(
+            audit_seed_names, final, classified, export_rejected, unverified_companies,
+            market=str(scope.get("market") or query_context.get("industry") or ""),
+        )
+
     return {
         "query": query,
+        "recall_audit_md": recall_audit_md,
         "query_context": query_context,
         "pipeline_profile": profile,
         "recall_mode": recall,
@@ -640,9 +795,258 @@ def _alpha_name(r: dict) -> str:
     return fix_mojibake(str(r.get("company") or r.get("brand") or "")).strip().lower()
 
 
+def _nkey(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _guarantee_seeds(
+    final: list[dict], unverified: list[dict], query_context: dict, seed_domain_map: dict
+) -> int:
+    """Guarantee every curated seed appears in the final dataset, in its assigned section -
+    regardless of crawl/classification outcome. Seeds in 'unverified' are moved into their
+    section; seeds missing entirely are added as a row. Returns count added/restored."""
+    seed_sections = query_context.get("seed_sections") or {}  # name -> assigned section
+    if not seed_sections:
+        return 0
+
+    def _fuzzy(a: str, b: str) -> bool:
+        return bool(a) and bool(b) and (a == b or (len(a) >= 5 and a in b) or (len(b) >= 5 and b in a))
+
+    restored = 0
+    for name, section in seed_sections.items():
+        k = _nkey(name)
+        if not k:
+            continue
+        existing = next((c for c in final if _fuzzy(k, _nkey(c.get("company") or c.get("brand")))), None)
+        if existing is not None:
+            # already in final — make sure it's kept and pinned to its section
+            existing["is_relevant"] = True
+            existing["is_seed"] = True
+            if not str(existing.get("_forced_section") or "").strip():
+                existing["_forced_section"] = section
+            continue
+        # not in final — add it (use a resolved domain if we have one)
+        dom = seed_domain_map.get(k, "")
+        final.append(
+            {
+                "company": name,
+                "brand": name,
+                "domain": dom,
+                "website": dom,
+                "role": "Manufacturer",
+                "is_relevant": True,
+                "is_seed": True,
+                "is_major": True,
+                "_forced_section": section,
+                "confidence": 0.7,
+                "quality_score": 0.7,
+                "data_sources": "curated seed (guaranteed)",
+            }
+        )
+        restored += 1
+    # drop any guaranteed seeds out of the Not-Verified list (no double-listing)
+    seed_keys = {_nkey(n) for n in seed_sections}
+    unverified[:] = [
+        u for u in unverified if not any(_fuzzy(_nkey(u.get("company")), sk) for sk in seed_keys)
+    ]
+    return restored
+
+
+def _section_family(section_name: str) -> str | None:
+    """Map a section heading to its value-chain family, or None if ambiguous."""
+    s = (section_name or "").lower()
+    # service / integration / connectivity sections (e.g. 'SATCOM Service Providers / Integrators')
+    if any(w in s for w in ("service provider", "integrator", "integration", "connectivity", "managed service")):
+        return "service"
+    # network / capacity / operator sections
+    if any(w in s for w in ("network", "capacity", "operator", "carrier")):
+        return "operator"
+    if any(w in s for w in ("distributor", "distribution", "trader", "wholesale")):
+        return "distributor"
+    if any(w in s for w in ("supplier", "raw material", "feedstock", "grower")):
+        return "supplier"
+    if any(w in s for w in ("manufacturer", "producer", "processing", "processor", "oem", "equipment",
+                            "re-refin", "refining", "refiner")):
+        return "manufacturer"
+    if "brand" in s:
+        return "brand"
+    return None
+
+
+_FAMILY_WORDS = {
+    "distributor": ("distributor", "wholesal", "trader", "reseller", "retail", "marketer", "supplier", "brand", "offtaker"),
+    "supplier": ("supplier", "grower", "feedstock", "raw", "farm", "producer", "cultivat"),
+    "manufacturer": ("manufacturer", "producer", "processor", "maker", "refiner", "oem", "extractor", "miller", "production", "equipment"),
+    "brand": ("brand", "marketer", "retail"),
+    "service": ("service", "integrator", "integration", "provider", "managed", "solution", "aggregator", "reseller", "connectivity", "operator"),
+    "operator": ("operator", "network", "capacity", "carrier", "fleet", "constellation", "provider", "infrastructure"),
+}
+_FAMILY_LABEL = {
+    "distributor": "Distributor",
+    "supplier": "Supplier",
+    "manufacturer": "Producer",
+    "brand": "Brand",
+    "service": "Service Provider",
+    "operator": "Operator",
+}
+
+
+def _consistent_role(market_role: str, section_name: str, main_product: str) -> str:
+    """Keep the LLM role if it fits the section's family; otherwise replace it with a
+    section-appropriate label (so a Distributors section never shows 'Processor')."""
+    role = str(market_role or "").strip()
+    fam = _section_family(section_name)
+    if not fam:
+        return role  # custom/ambiguous section — trust the LLM role
+    if role and any(w in role.lower() for w in _FAMILY_WORDS[fam]):
+        return role  # already consistent
+    prod = (main_product or "").strip()
+    label = _FAMILY_LABEL[fam]
+    return f"{prod} {label}".strip() if prod else label
+
+
+def _print_seed_audit(
+    seed_names: list[str],
+    final: list[dict],
+    classified: list[dict],
+    export_rejected: list[dict],
+    unverified: list[dict],
+    market: str = "",
+) -> str:
+    """Independent-recall audit: with the research-team list NOT pinned, report which of their
+    companies the system re-discovered on its own (found / kept / rejected / missed, with reasons)
+    and how many NET-NEW companies it surfaced beyond their list. Prints to console AND returns a
+    CEO-facing markdown report string."""
+    import re
+
+    def _k(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+    def _match(name: str, pool: list[tuple[str, dict]]) -> dict | None:
+        k = _k(name)
+        if not k:
+            return None
+        for disp, rec in pool:
+            d = _k(disp)
+            if d and (d == k or (len(k) >= 5 and k in d) or (len(d) >= 5 and d in k)):
+                return rec
+        return None
+
+    def _pool(rows: list[dict], name_key: str = "company") -> list[tuple[str, dict]]:
+        return [((c.get(name_key) or c.get("brand") or ""), c) for c in rows]
+
+    final_relevant = [c for c in final if c.get("is_relevant")]
+    final_pool = _pool(final_relevant)
+    rej_pool = _pool(export_rejected)
+    unv_pool = _pool(unverified)
+    allc_pool = _pool(classified)
+
+    kept, rejected, unverif, found_not_kept, missed = [], [], [], [], []
+    matched_records: list[dict] = []
+    for s in seed_names:
+        if (rec := _match(s, final_pool)) is not None:
+            kept.append(s)
+            matched_records.append(rec)
+        elif (r := _match(s, rej_pool)) is not None:
+            rejected.append((s, str(r.get("reject_reason") or r.get("reason") or "dropped by quality gate")))
+        elif (u := _match(s, unv_pool)) is not None:
+            unverif.append((s, str(u.get("reason") or "could not confirm")))
+        elif _match(s, allc_pool):
+            found_not_kept.append(s)
+        else:
+            missed.append(s)
+
+    # NET-NEW: companies the system exported that are NOT on the research-team benchmark list.
+    matched_ids = {id(r) for r in matched_records}
+    net_new = [
+        (c.get("company") or c.get("brand") or "") for c in final_relevant if id(c) not in matched_ids
+    ]
+    net_new = [n for n in net_new if n]
+
+    n = len(seed_names)
+    found = n - len(missed)
+    pct = round(100 * found / n) if n else 0
+    kept_pct = round(100 * len(kept) / n) if n else 0
+
+    print("\n" + "=" * 64, flush=True)
+    print("  INDEPENDENT RECALL AUDIT (benchmark list NOT pinned)", flush=True)
+    print("=" * 64, flush=True)
+    print(f"  research-team companies     : {n}", flush=True)
+    print(f"  re-discovered on its own    : {found}/{n} ({pct}%)", flush=True)
+    print(f"    -> KEPT in final output   : {len(kept)}", flush=True)
+    print(f"    -> REJECTED (with reason) : {len(rejected)}", flush=True)
+    print(f"    -> UNVERIFIED (with reason): {len(unverif)}", flush=True)
+    print(f"    -> found, not exported    : {len(found_not_kept)}", flush=True)
+    print(f"  MISSED (not found at all)   : {len(missed)}", flush=True)
+    print(f"  NET-NEW beyond their list   : {len(net_new)}", flush=True)
+    if missed:
+        print("  -- MISSED:", flush=True)
+        for s in missed:
+            print(f"       x {s}", flush=True)
+    print("=" * 64 + "\n", flush=True)
+
+    # ---- CEO-facing markdown report ----
+    def _bullets(items: list[str]) -> str:
+        return "\n".join(f"- {x}" for x in items) if items else "_(none)_"
+
+    md: list[str] = []
+    title = market.strip() or "Market"
+    md.append(f"# Independent Recall Audit — {title}\n")
+    md.append(
+        f"The research team identified **{n} companies** in this market. To test the system's *own* "
+        f"discovery power, **their list was withheld from the run** — the engine received only the "
+        f"market definition and had to find these companies through its AI market knowledge and "
+        f"multi-source web search.\n"
+    )
+    md.append(
+        f"## Result: the system independently re-discovered **{found} of {n} ({pct}%)**\n"
+    )
+    md.append("| Outcome | Companies |")
+    md.append("|---|---:|")
+    md.append(f"| Re-discovered and exported | {len(kept)} ({kept_pct}%) |")
+    md.append(f"| Found, held for manual review (unverified) | {len(unverif)} |")
+    md.append(f"| Found, filtered by the quality gate | {len(rejected)} |")
+    md.append(f"| Found, not exported | {len(found_not_kept)} |")
+    md.append(f"| Not found by the engine | {len(missed)} |")
+    md.append("")
+    md.append(
+        f"Beyond the benchmark, the system also surfaced **{len(net_new)} additional companies** that "
+        f"were not on the research team's list.\n"
+    )
+    md.append("### Re-discovered and exported\n" + _bullets(kept) + "\n")
+    if unverif:
+        md.append("### Found, held for review\n" + _bullets([f"{s} — {why}" for s, why in unverif]) + "\n")
+    if rejected:
+        md.append("### Found, filtered by quality gate\n" + _bullets([f"{s} — {why}" for s, why in rejected]) + "\n")
+    if found_not_kept:
+        md.append("### Found, not exported\n" + _bullets(found_not_kept) + "\n")
+    md.append("### Not found by the engine\n" + _bullets(missed) + "\n")
+    md.append("### Net-new companies (beyond the research team's list)\n" + _bullets(net_new) + "\n")
+    return "\n".join(md)
+
+
 def _alpha_sort_sections(grouped: list) -> list:
-    """Order companies A->Z within each section (sections keep their given order)."""
+    """Order companies strictly A->Z within each section (one clean alphabetical list)."""
     return [(name, sorted(rows, key=_alpha_name)) for name, rows in grouped]
+
+
+def _multi_segs(r: dict) -> list:
+    return [s for s in (r.get("multi_segments") or []) if isinstance(s, dict) and str(s.get("role") or "").strip()]
+
+
+def _partition_multisegment(rows: list) -> tuple[list, list]:
+    """Split into (multi-segment players, single). Multi = operates in 2+ sections; lifted to a
+    top block ordered most-segments-first then A->Z. Multi companies appear ONCE, at the top."""
+    multi = [r for r in rows if len(_multi_segs(r)) >= 2]
+    multi_ids = {id(r) for r in multi}
+    single = [r for r in rows if id(r) not in multi_ids]
+    multi.sort(key=lambda r: (-len(_multi_segs(r)), _alpha_name(r)))
+    return multi, single
+
+
+def _multi_role_label(r: dict) -> str:
+    """Join a multi-segment company's distinct roles with ' + ' (e.g. 'Re-Refiner + Offtaker')."""
+    return " + ".join(dict.fromkeys(str(s["role"]).strip() for s in _multi_segs(r)))
 
 
 def save_pipeline_csv(result: dict[str, Any], path: str) -> str:
@@ -675,13 +1079,16 @@ def save_pipeline_csv(result: dict[str, Any], path: str) -> str:
     custom_sections = [
         str(s).strip() for s in (ctx.get("sections") or []) if str(s).strip()
     ]
+    multi_rows, single_rows = _partition_multisegment(rows)
     if custom_sections:
         taxonomy = custom_sections
-        grouped = group_into_sections(rows, taxonomy, main_product, custom=True)
+        grouped = group_into_sections(single_rows, taxonomy, main_product, custom=True)
     else:
         taxonomy = build_section_taxonomy(main_product)
-        grouped = group_into_sections(rows, taxonomy, main_product)
+        grouped = group_into_sections(single_rows, taxonomy, main_product)
     grouped = _alpha_sort_sections(grouped)
+    if multi_rows:
+        grouped = [("Multi-Segment Players", multi_rows)] + grouped
 
     _HEADER = [
         "#",
@@ -690,32 +1097,36 @@ def save_pipeline_csv(result: dict[str, Any], path: str) -> str:
         "Parent_or_Independent",
         "Website",
         "Industry",
-        "Role",
         "Functionality",
-        "Key_Products",
         "Geography",
-        "Confidence",
-        "Quality_Score",
         "Is_Relevant",
-        "Data_Sources",
         "Summary",
     ]
 
-    def _row_cells(i: int, r: dict) -> list:
+    def _row_cells(i: int, r: dict, section_name: str = "") -> list:
         from vendor_intel.pipeline.csv_fields import (
             company_summary_cell,
             format_csv_functionality,
-            truncate_key_products,
         )
 
         from vendor_intel.utils.domains import fix_mojibake
 
         kp_raw = r.get("key_products", "") or r.get("product_system_types", "")
-        key_products = truncate_key_products(kp_raw, max_items=3, max_len=48)
         role = str(r.get("role") or "Other")
         role_desc = str(r.get("role_description", "") or r.get("role_detail", ""))
         company = fix_mojibake(str(r.get("company", "")))
         brand = fix_mojibake(str(r.get("brand", "") or "")) or company
+        # Functionality is composed from the market-role detail when the role pass ran,
+        # else from the generic classifier role + key products.
+        mr_detail = str(r.get("market_role_detail") or "").strip()
+        functionality = mr_detail or format_csv_functionality(
+            role,
+            role_desc,
+            kp_raw,
+            market=industry,
+            company_function=str(r.get("company_function") or ""),
+            scope=_scope,
+        )
         return [
             i,
             company,
@@ -723,21 +1134,9 @@ def save_pipeline_csv(result: dict[str, Any], path: str) -> str:
             r.get("parent", "") or r.get("parent_or_independent", ""),
             r.get("website", "") or r.get("domain", ""),
             industry,
-            role,
-            format_csv_functionality(
-                role,
-                role_desc,
-                kp_raw,
-                market=industry,
-                company_function=str(r.get("company_function") or ""),
-                scope=_scope,
-            ),
-            key_products,
+            functionality,
             country,
-            round(float(r.get("confidence") or 0), 3),
-            round(float(r.get("quality_score") or r.get("confidence") or 0), 3),
             "yes" if r.get("is_relevant") else "no",
-            r.get("data_sources", ""),
             company_summary_cell(
                 str(r.get("company_summary") or ""),
                 company=str(r.get("company") or ""),
@@ -765,7 +1164,7 @@ def save_pipeline_csv(result: dict[str, Any], path: str) -> str:
                     w.writerow([])  # blank spacer row between sections
                 w.writerow([f"=== {section_name} ({len(section_rows)}) ==="])
                 for i, r in enumerate(section_rows, 1):
-                    w.writerow(_row_cells(i, r))
+                    w.writerow(_row_cells(i, r, section_name))
             if unverified:
                 w.writerow([])
                 w.writerow([f"=== Not Verified - Could Not Confirm ({len(unverified)}) ==="])
@@ -778,8 +1177,7 @@ def save_pipeline_csv(result: dict[str, Any], path: str) -> str:
                             u.get("domain", ""),
                             industry,
                             "(unverified)",
-                            "", "", country, "", "", "no",
-                            "",
+                            country, "no",
                             str(u.get("reason") or ""),
                         ]
                     )
@@ -828,11 +1226,14 @@ def save_pipeline_docx(result: dict[str, Any], path: str) -> str:
 
     main_product = main_product_label(ctx, _scope)
     custom_sections = [str(s).strip() for s in (ctx.get("sections") or []) if str(s).strip()]
+    multi_rows, single_rows = _partition_multisegment(rows)
     if custom_sections:
-        grouped = group_into_sections(rows, custom_sections, main_product, custom=True)
+        grouped = group_into_sections(single_rows, custom_sections, main_product, custom=True)
     else:
-        grouped = group_into_sections(rows, build_section_taxonomy(main_product), main_product)
+        grouped = group_into_sections(single_rows, build_section_taxonomy(main_product), main_product)
     grouped = _alpha_sort_sections(grouped)
+    if multi_rows:
+        grouped = [("Multi-Segment Players", multi_rows)] + grouped
 
     doc = Document()
     doc.add_heading(industry or main_product or "Market Landscape", level=0)
@@ -845,7 +1246,8 @@ def save_pipeline_docx(result: dict[str, Any], path: str) -> str:
             company = fix_mojibake(str(r.get("company") or r.get("brand") or "")).strip()
             role = str(r.get("role") or "Other")
             kp_raw = r.get("key_products", "") or r.get("product_system_types", "")
-            func = format_csv_functionality(
+            # Functionality only in the brackets (no role label) — what the company does.
+            func = str(r.get("market_role_detail") or "").strip() or format_csv_functionality(
                 role,
                 str(r.get("role_description", "") or r.get("role_detail", "")),
                 kp_raw,

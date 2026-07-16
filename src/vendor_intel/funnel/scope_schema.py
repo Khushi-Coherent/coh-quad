@@ -42,7 +42,7 @@ def _normalize_domain(raw: str) -> str:
 
 
 def normalize_seed_companies(
-    raw: Any, *, max_items: int = 30
+    raw: Any, *, max_items: int = 250
 ) -> list[tuple[str, str, str]]:
     """Returns (canonical_name, primary_domain, company_function)."""
     if not isinstance(raw, list):

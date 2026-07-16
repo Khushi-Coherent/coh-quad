@@ -20,3 +20,6 @@ validation_report.txt
 # generated deliverables / local artifacts
 output/
 validation_report.txt
+
+# private curated seed lists
+queries/seeds/

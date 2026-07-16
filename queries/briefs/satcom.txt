@@ -1,0 +1,22 @@
+Functional Entities in the Satcom Value Chain
+
+1. Upstream: Manufacturers & Launch Providers
+- Function: Designing, fabricating, and launching physical space assets.
+- Core Entities: Satellite Manufacturers (e.g., Thales Alenia Space, Maxar, Lockheed Martin) and Launch Providers (e.g., SpaceX, Blue Origin).
+- Business Model: B2B hardware sales and fixed-contract aerospace service delivery.
+
+2. Midstream: Satellite Operators
+- Function: Flying the satellites, coordinating orbital slots, and managing spectrum frequencies.
+- Core Entities: Legacy Wholesale Operators (e.g., Arabsat, Avanti, SES) and Vertically Integrated Constellations (e.g., Starlink).
+- Business Model: Wholesale leasing of raw transponder capacity and spectrum to downstream partners.
+
+3. Downstream: Ground Segment & Hardware Manufacturers
+- Function: Creating the physical infrastructure that links space assets to terrestrial networks.
+- Core Entities: Ground Infrastructure Providers (e.g., Kratos, Gilat) and User Terminal OEMs (antenna, transceiver, modem manufacturers).
+- Business Model: Direct enterprise/consumer hardware sales and Ground-Station-as-a-Service.
+
+4. Downstream: Network & Service Providers
+- Function: Managing end-to-end data networks, billing, value-added software, and client installations.
+- Core Entities: Managed Service Providers (e.g., Marlink, Speedcast) and Telecoms/ISPs (e.g., Orange, Vodafone).
+- Business Model: Recurring subscription revenue, tiered data packages, enterprise SLAs.
+

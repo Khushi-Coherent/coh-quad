@@ -38,10 +38,12 @@ class Settings(BaseSettings):
     )
 
     # LLM
-    llm_provider: Literal["anthropic", "gemini", "groq", "opencode", "mock"] = Field(
+    llm_provider: Literal["anthropic", "deepseek", "gemini", "groq", "opencode", "mock"] = Field(
         default="anthropic", validation_alias="LLM_PROVIDER"
     )
     anthropic_api_key: str = Field(default="", validation_alias="ANTHROPIC_API_KEY")
+    deepseek_api_key: str = Field(default="", validation_alias="DEEPSEEK_API_KEY")
+    deepseek_model: str = Field(default="deepseek-chat", validation_alias="DEEPSEEK_MODEL")
     gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
     groq_api_key: str = Field(default="", validation_alias="GROQ_API_KEY")
     opencode_api_key: str = Field(default="", validation_alias="OPENCODE_API_KEY")
@@ -164,6 +166,9 @@ class Settings(BaseSettings):
     pipeline_enumerate_players: bool = Field(
         default=True, validation_alias="PIPELINE_ENUMERATE_PLAYERS"
     )
+    pipeline_market_roles: bool = Field(
+        default=True, validation_alias="PIPELINE_MARKET_ROLES"
+    )
     pipeline_strict_geo: bool = Field(
         default=True, validation_alias="PIPELINE_STRICT_GEO"
     )
@@ -179,10 +184,10 @@ class Settings(BaseSettings):
     pipeline_export_min_rows: int = Field(default=0, validation_alias="PIPELINE_EXPORT_MIN_ROWS")
     pipeline_export_max_rows: int = Field(default=200, validation_alias="PIPELINE_EXPORT_MAX_ROWS")
     pipeline_global_discover_max: int = Field(
-        default=280, validation_alias="PIPELINE_GLOBAL_DISCOVER_MAX"
+        default=160, validation_alias="PIPELINE_GLOBAL_DISCOVER_MAX"
     )
     pipeline_global_enrich_max: int = Field(
-        default=280, validation_alias="PIPELINE_GLOBAL_ENRICH_MAX"
+        default=160, validation_alias="PIPELINE_GLOBAL_ENRICH_MAX"
     )
     pipeline_global_export_min_rows: int = Field(
         default=0, validation_alias="PIPELINE_GLOBAL_EXPORT_MIN_ROWS"
